@@ -224,6 +224,9 @@
                 <div id="progress-chart" class="chart-container"></div>
             </div>
 
+            <!-- 逐日進度檢討表 -->
+            <div id="review-card" class="bg-white rounded-2xl shadow-sm border border-slate-200/80"></div>
+
             <!-- 底部小圖表三合一 -->
             <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
                 <div class="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-4 transition-all duration-300 hover:shadow-md">
@@ -1734,6 +1737,7 @@
             }
             renderCalendar();
             renderEvents();
+            renderReview();
 
             displayActualProgress = baseActualProgress.map((val, idx) => {
                 if (idx < targetMonthIdx) return val; 
@@ -2947,18 +2951,20 @@
         window.addEventListener('resize', () => { if (currentView === 'photos') renderPhotoFolders(); });
 
         // =====================================================================
-        // 檔案管理模組：以 Google 雲端硬碟中的「專案檔案庫」資料夾為根目錄，比照雲端硬碟的資料夾管理方式
+        // 檔案管理模組：檔案存放在 Google 雲端硬碟的「專案檔案庫」，
+        // 透過部署在 Google Apps Script 的中繼服務存取（apps-script/Code.gs），使用者免登入、不限時
         // =====================================================================
+        // 中繼服務網址：Apps Script「網頁應用程式網址」（…/exec）。部署後填在這裡即可，使用者端不需任何設定
+        const FILE_API_URL = 'https://script.google.com/macros/s/AKfycbx0I41ZbPulR7fOjCsH7PdDsaXL1Q8gm5NeoB6evy8onrLqkuX2c3clSi3RY3we3APyIw/exec';
         const FM_FOLDER_MIME = 'application/vnd.google-apps.folder';
-        const FM_FIELDS = 'id,name,mimeType,size,modifiedTime,iconLink,thumbnailLink,webViewLink,parents,lastModifyingUser(displayName)';
         const FM_DEFAULT_FOLDERS = ['01_契約文件', '02_施工計畫與品質計畫', '03_設計圖說', '04_會議紀錄', '05_估驗計價', '06_品管與材料檢驗', '07_職業安全衛生', '08_公文往來', '09_其他'];
-        const DRIVE_API = 'https://www.googleapis.com/drive/v3';
-        const DRIVE_COMMON = 'supportsAllDrives=true';
+        const FM_MAX_UPLOAD_MB = 25;
 
         const fm = {
             status: 'idle',      // idle | connecting | ready | error
             error: '',
             path: [],            // 麵包屑：[{ id, name }]
+            rootUrl: '',
             items: [],
             loading: false,
             selected: new Set(),
@@ -2968,191 +2974,108 @@
             sortDir: 1,
             searchTerm: '',
             searchResults: null, // 搜尋模式時為陣列
-            index: null,         // 搜尋用索引 { at, items: Map(id -> item) }
+            index: null,         // 整個檔案庫的索引 { at, items: Map(id -> item) }（資料夾樹與搜尋用）
+            treeOpen: new Set(),
             uploads: [],
             uploadPanelOpen: true
         };
         const isTouch = window.matchMedia('(pointer: coarse)').matches;
+        const fmThumbCache = new Map();
 
-        // ---- Google Drive API 包裝（所有雲端操作集中在這裡） ----
+        const fileToBase64 = (file) => new Promise((resolve, reject) => {
+            const r = new FileReader();
+            r.onload = () => resolve(String(r.result).split(',')[1] || '');
+            r.onerror = () => reject(new Error('讀取檔案失敗'));
+            r.readAsDataURL(file);
+        });
+
+        // ---- 檔案庫 API（所有雲端操作集中在這裡） ----
+        // 以 text/plain 送出 JSON，避免瀏覽器跨網域預檢；Apps Script 回應 { ok, data | error }
         const driveApi = {
-            async req(url, opts = {}) {
-                if (!accessToken) throw new Error('unauthorized');
-                const res = await fetch(url, { ...opts, headers: { 'Authorization': 'Bearer ' + accessToken, ...(opts.headers || {}) } });
-                if (res.status === 401) { handleDriveAuthError(); fm.status = 'idle'; fmRender(); throw new Error('unauthorized'); }
-                if (!res.ok) {
-                    let msg = '';
-                    try { msg = (await res.json()).error?.message || ''; } catch (e) {}
-                    throw new Error(msg || `HTTP ${res.status}`);
+            async call(action, params = {}) {
+                if (!FILE_API_URL) throw new Error('尚未設定檔案庫服務');
+                let res;
+                try {
+                    res = await fetch(FILE_API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ action, ...params }) });
+                } catch (e) {
+                    throw new Error('無法連線到檔案庫服務，請檢查網路');
                 }
-                return res;
+                let json;
+                try { json = await res.json(); } catch (e) { throw new Error('檔案庫服務回應格式錯誤（請確認部署設定為「所有人」可存取）'); }
+                if (!json.ok) throw new Error(json.error || '檔案庫服務發生錯誤');
+                return json.data;
             },
-            async query(q) {
-                const out = [];
-                let pageToken = '';
-                do {
-                    const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=nextPageToken,files(${FM_FIELDS})&pageSize=1000&includeItemsFromAllDrives=true&${DRIVE_COMMON}${pageToken ? '&pageToken=' + pageToken : ''}`;
-                    const data = await (await this.req(url)).json();
-                    out.push(...(data.files || []));
-                    pageToken = data.nextPageToken || '';
-                } while (pageToken);
-                return out;
-            },
-            list(folderId) {
-                return this.query(`'${folderId}' in parents and trashed=false`);
-            },
-            listMany(folderIds) {
-                return this.query(`(${folderIds.map(id => `'${id}' in parents`).join(' or ')}) and trashed=false`);
-            },
-            async get(id) {
-                return (await this.req(`${DRIVE_API}/files/${id}?fields=${FM_FIELDS},trashed&${DRIVE_COMMON}`)).json();
-            },
-            async createFolder(name, parentId) {
-                return (await this.req(`${DRIVE_API}/files?fields=${FM_FIELDS}&${DRIVE_COMMON}`, {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ name, mimeType: FM_FOLDER_MIME, parents: [parentId] })
-                })).json();
-            },
-            async rename(id, name) {
-                return (await this.req(`${DRIVE_API}/files/${id}?fields=${FM_FIELDS}&${DRIVE_COMMON}`, {
-                    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name })
-                })).json();
-            },
-            async move(id, fromId, toId) {
-                return (await this.req(`${DRIVE_API}/files/${id}?addParents=${toId}&removeParents=${fromId}&fields=${FM_FIELDS}&${DRIVE_COMMON}`, {
-                    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: '{}'
-                })).json();
-            },
-            async trash(id) {
-                // 移到 Google 雲端硬碟的垃圾桶（30 天內可在雲端硬碟中還原），不直接永久刪除
-                return (await this.req(`${DRIVE_API}/files/${id}?${DRIVE_COMMON}`, {
-                    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ trashed: true })
-                })).json();
-            },
+            info() { return this.call('info'); },
+            list(folderId) { return this.call('list', { folderId }); },
+            async listFolders(folderId) { return (await this.list(folderId)).filter(i => i.mimeType === FM_FOLDER_MIME); },
+            index() { return this.call('index'); },
+            createFolder(name, parentId) { return this.call('createFolder', { name, parentId }); },
+            ensureFolder(name, parentId) { return this.call('ensureFolder', { name, parentId }); },
+            rename(id, name) { return this.call('rename', { id, name }); },
+            move(id, fromId, toId) { return this.call('move', { id, to: toId }); },
+            trash(id) { return this.call('trash', { id }); },
+            thumb(id) { return this.call('thumb', { id }); },
             async downloadBlob(id) {
-                return (await this.req(`${DRIVE_API}/files/${id}?alt=media&${DRIVE_COMMON}`)).blob();
+                const d = await this.call('download', { id });
+                return dataUrlToBlob(`data:${d.mimeType || 'application/octet-stream'};base64,${d.base64}`);
             },
-            // 可續傳上傳（支援大檔案與進度顯示）
+            // 上傳：先轉 base64，以 XHR 送出以顯示進度
             upload(file, parentId, onProgress) {
                 return new Promise(async (resolve, reject) => {
                     try {
-                        const init = await this.req(`https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=${FM_FIELDS}&${DRIVE_COMMON}`, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json; charset=UTF-8', 'X-Upload-Content-Type': file.type || 'application/octet-stream' },
-                            body: JSON.stringify({ name: file.name, parents: [parentId] })
-                        });
-                        const sessionUrl = init.headers.get('Location');
+                        if (!FILE_API_URL) throw new Error('尚未設定檔案庫服務');
+                        if (file.size > FM_MAX_UPLOAD_MB * 1024 * 1024) throw new Error(`超過 ${FM_MAX_UPLOAD_MB}MB，請直接在雲端硬碟上傳`);
+                        const base64 = await fileToBase64(file);
                         const xhr = new XMLHttpRequest();
-                        xhr.open('PUT', sessionUrl);
-                        xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress?.(e.loaded / e.total); };
-                        xhr.onload = () => (xhr.status >= 200 && xhr.status < 300) ? resolve(JSON.parse(xhr.responseText)) : reject(new Error(`HTTP ${xhr.status}`));
+                        xhr.open('POST', FILE_API_URL);
+                        xhr.setRequestHeader('Content-Type', 'text/plain;charset=utf-8');
+                        xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress?.(Math.min(0.98, e.loaded / e.total)); };
+                        xhr.onload = () => {
+                            try {
+                                const json = JSON.parse(xhr.responseText);
+                                if (!json.ok) throw new Error(json.error || '上傳失敗');
+                                onProgress?.(1);
+                                resolve(json.data);
+                            } catch (err) { reject(err instanceof SyntaxError ? new Error('檔案庫服務回應格式錯誤') : err); }
+                        };
                         xhr.onerror = () => reject(new Error('網路連線中斷'));
-                        xhr.send(file);
+                        xhr.send(JSON.stringify({ action: 'upload', parentId, name: file.name, mimeType: file.type || 'application/octet-stream', base64 }));
                     } catch (err) { reject(err); }
                 });
             }
         };
 
-        // ---- 連線與檔案庫設定 ----
-        function requestDriveToken() {
-            return new Promise((resolve, reject) => {
-                const clientId = projectInfo.googleClientId;
-                if (!clientId) { reject(new Error('no-client-id')); return; }
-                if (typeof google === 'undefined' || !google.accounts?.oauth2) { reject(new Error('Google 登入元件尚未載入，請稍後再試')); return; }
-                const client = google.accounts.oauth2.initTokenClient({
-                    client_id: clientId,
-                    scope: SCOPES,
-                    callback: (resp) => {
-                        if (resp.error) { reject(new Error(resp.error)); return; }
-                        accessToken = resp.access_token;
-                        resolve(accessToken);
-                    },
-                    error_callback: (err) => reject(new Error(err?.message || err?.type || '登入視窗被關閉'))
-                });
-                client.requestAccessToken({ prompt: '' });
-            });
-        }
-
-        window.fmConnect = async function() {
-            if (!projectInfo.googleClientId && READ_ONLY) {
-                fm.status = 'error'; fm.error = '系統尚未設定 Google 連線，請洽系統管理者'; fmRender();
-                return;
-            }
-            if (!projectInfo.googleClientId) {
-                window.showToast('請先在「編輯工程資訊」填入 Google Client ID');
-                window.switchView('dashboard');
-                window.openModal('project_info');
-                return;
-            }
+        // ---- 開啟檔案庫（切到「檔案管理」分頁時自動進行，不需登入） ----
+        async function fmOpenRoot() {
             fm.status = 'connecting'; fmRender();
             try {
-                await requestDriveToken();
-                await fmOpenRoot();
+                const root = await driveApi.info();
+                fm.path = [{ id: root.id, name: root.name || '專案檔案庫' }];
+                fm.rootUrl = root.url || '';
+                fm.status = 'ready';
+                fm.error = '';
+                await fmLoad();
+                fmRefreshTree();
             } catch (err) {
                 fm.status = 'error';
-                fm.error = err.message === 'no-client-id' ? '尚未設定 Google Client ID' : err.message;
-                fmRender();
-            }
-        };
-
-        async function fmOpenRoot() {
-            if (!projectInfo.fileRootFolderId) { fm.status = 'setup'; fmRender(); return; }
-            try {
-                const root = await driveApi.get(projectInfo.fileRootFolderId);
-                if (root.trashed) throw new Error('檔案庫資料夾已被移到垃圾桶');
-                fm.path = [{ id: root.id, name: root.name || '專案檔案庫' }];
-                fm.status = 'ready';
-                await fmLoad();
-            } catch (err) {
-                if (err.message === 'unauthorized') return;
-                fm.status = 'setup';
-                fm.error = `無法開啟目前設定的檔案庫（${err.message}）。可能是你的 Google 帳號沒有該資料夾的權限，請向管理者索取共用權限，或重新設定檔案庫。`;
+                fm.error = err.message;
                 fmRender();
             }
         }
+        window.fmRetry = function() { fmOpenRoot(); };
 
-        window.fmCreateLibrary = async function(withDefaults) {
-            try {
-                const root = await driveApi.createFolder('CIER_專案檔案庫', 'root');
-                if (withDefaults) {
-                    for (const name of FM_DEFAULT_FOLDERS) await driveApi.createFolder(name, root.id);
-                }
-                projectInfo.fileRootFolderId = root.id;
-                await window.saveProjectConfig('專案檔案庫已建立');
-                fm.error = '';
-                await fmOpenRoot();
-            } catch (err) {
-                if (err.message !== 'unauthorized') window.showToast('建立檔案庫失敗：' + err.message);
-            }
-        };
-
-        window.fmLinkLibrary = async function() {
-            const val = await fmPrompt('連結既有的雲端硬碟資料夾', '貼上資料夾網址（例如 https://drive.google.com/drive/folders/…）或資料夾 ID', '', '連結');
-            if (!val) return;
-            const m = val.match(/folders\/([a-zA-Z0-9_-]+)/) || val.match(/[?&]id=([a-zA-Z0-9_-]+)/) || val.match(/^([a-zA-Z0-9_-]{10,})$/);
-            if (!m) { window.showToast('看不出資料夾 ID，請貼上完整的資料夾網址'); return; }
-            try {
-                const f = await driveApi.get(m[1]);
-                if (f.mimeType !== FM_FOLDER_MIME) throw new Error('這不是資料夾');
-                projectInfo.fileRootFolderId = f.id;
-                await window.saveProjectConfig(`已連結檔案庫「${f.name}」`);
-                fm.error = '';
-                await fmOpenRoot();
-            } catch (err) {
-                if (err.message !== 'unauthorized') window.showToast('無法連結：' + err.message);
-            }
-        };
-
-        window.fmChangeLibrary = function() {
-            fm.status = 'setup';
-            fm.error = '';
-            fmRender();
-        };
+        // 資料夾樹：讀取整個檔案庫索引後重繪左側樹狀結構
+        async function fmRefreshTree(force = true) {
+            if (force) fm.index = null;
+            try { await fmBuildIndex(); } catch (e) { console.warn('資料夾樹載入失敗', e); }
+            fmRenderTree();
+        }
 
         // ---- 讀取與排序 ----
         async function fmLoad() {
             const folder = fm.path[fm.path.length - 1];
             if (!folder) return;
+            fm.path.forEach(p => fm.treeOpen.add(p.id));
             fm.loading = true;
             fm.selected.clear();
             fmRender();
@@ -3164,6 +3087,7 @@
             }
             fm.loading = false;
             fmRender();
+            if (!fm.index) fmRefreshTree(false);
         }
 
         const fmIsFolder = (it) => it.mimeType === FM_FOLDER_MIME;
@@ -3233,9 +3157,7 @@
             const root = document.getElementById('fm-root');
             if (!root) return;
 
-            if (fm.status === 'ready' && !accessToken) fm.status = 'idle';
-            // 已經在「編輯工程資訊」連線過 Google Drive（有有效授權）時，直接開啟檔案庫，不必再按一次
-            if (fm.status === 'idle' && accessToken) { fm.status = 'connecting'; fmOpenRoot(); }
+            if (fm.status === 'idle' && FILE_API_URL) { fmOpenRoot(); return; }
 
             if (fm.status !== 'ready') {
                 root.innerHTML = fmRenderGate();
@@ -3251,7 +3173,9 @@
             }).join('');
 
             const sortOpts = [['name', '名稱'], ['modifiedTime', '修改時間'], ['size', '檔案大小']];
-            root.innerHTML = fmToolbarHtml(crumbs, inSearch, sortOpts) + `
+            root.innerHTML = `<div class="flex flex-1 min-h-0">
+                <aside id="fm-tree" class="hidden lg:flex flex-col w-64 shrink-0 border-r border-slate-100 rounded-l-2xl bg-slate-50/50" aria-label="資料夾樹"></aside>
+                <div class="flex-1 min-w-0 flex flex-col">` + fmToolbarHtml(crumbs, inSearch, sortOpts) + `
                 <!-- 內容 -->
                 <div id="fm-content" class="relative flex-1 p-2 md:p-3" onclick="if(event.target===this) window.fmClearSelection()" oncontextmenu="window.fmBackgroundMenu(event)">
                     ${fm.loading ? fmRenderSkeleton() : (items.length === 0 ? fmRenderEmpty(inSearch) : (fm.view === 'grid' ? fmRenderGrid(items, inSearch) : fmRenderList(items, inSearch)))}
@@ -3260,9 +3184,82 @@
                     </div>
                 </div>
                 <input type="file" id="fm-file-input" multiple class="hidden" onchange="window.fmUploadFiles(this.files); this.value='';">
-                <input type="file" id="fm-folder-input" webkitdirectory multiple class="hidden" onchange="window.fmUploadFiles(this.files, true); this.value='';">`;
+                <input type="file" id="fm-folder-input" webkitdirectory multiple class="hidden" onchange="window.fmUploadFiles(this.files, true); this.value='';">
+                </div></div>`;
             fmRenderBulkBar();
             fmBindItemEvents();
+            fmRenderTree();
+            fmLoadThumbs();
+        }
+
+        // ---- 左側資料夾樹（比照雲端硬碟）：點資料夾名稱開啟，點箭頭展開／收合 ----
+        function fmRenderTree() {
+            const aside = document.getElementById('fm-tree');
+            if (!aside || !fm.path[0]) return;
+            const root = fm.path[0];
+            const current = fm.searchResults ? null : fm.path[fm.path.length - 1]?.id;
+            const folders = fm.index ? [...fm.index.items.values()].filter(fmIsFolder) : null;
+            const childrenOf = (id) => (folders || []).filter(f => f.parents?.[0] === id)
+                .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant', { numeric: true }));
+            const node = (f, depth) => {
+                const kids = childrenOf(f.id);
+                const open = fm.treeOpen.has(f.id);
+                const isCur = f.id === current;
+                return `<div>
+                    <div data-tree-folder="${f.id}" class="fm-tree-row flex items-center gap-1 pr-2 rounded-lg ${isCur ? 'bg-indigo-100 text-indigo-800 font-bold' : 'text-slate-600 hover:bg-slate-100'}" style="padding-left:${0.25 + depth * 0.9}rem">
+                        <button type="button" onclick="window.fmTreeToggle('${f.id}')" class="w-6 h-7 flex items-center justify-center text-slate-400 ${kids.length ? '' : 'invisible'}" aria-label="${open ? '收合' : '展開'} ${escapeHtml(f.name)}" aria-expanded="${open}">
+                            <svg class="w-3 h-3 transition-transform ${open ? 'rotate-90' : ''}" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M9 5l7 7-7 7"></path></svg>
+                        </button>
+                        <button type="button" onclick="window.fmTreeOpen('${f.id}')" class="flex-1 min-w-0 flex items-center gap-2 py-1.5 text-left text-sm" title="${escapeHtml(f.name)}">
+                            <svg class="w-4 h-4 shrink-0 ${isCur ? 'text-indigo-500' : 'text-amber-400'}" fill="currentColor" viewBox="0 0 24 24"><path d="M10 4H4a2 2 0 00-2 2v12a2 2 0 002 2h16a2 2 0 002-2V8a2 2 0 00-2-2h-8l-2-2z"></path></svg>
+                            <span class="truncate">${escapeHtml(f.name)}</span>
+                        </button>
+                    </div>
+                    ${open ? kids.map(k => node(k, depth + 1)).join('') : ''}
+                </div>`;
+            };
+            aside.innerHTML = `
+                <p class="px-4 pt-4 pb-2 text-[11px] font-bold text-slate-400 tracking-wider">資料夾</p>
+                <nav class="flex-1 overflow-y-auto px-2 pb-4 max-h-[75vh]">
+                    ${node({ id: root.id, name: root.name }, 0)}
+                    ${folders ? '' : '<p class="px-3 py-2 text-xs text-slate-400">資料夾樹載入中…</p>'}
+                </nav>`;
+            if (!READ_ONLY) aside.querySelectorAll('[data-tree-folder]').forEach(el => fmMakeDropTarget(el, el.dataset.treeFolder));
+        }
+
+        window.fmTreeToggle = function(id) {
+            fm.treeOpen.has(id) ? fm.treeOpen.delete(id) : fm.treeOpen.add(id);
+            fmRenderTree();
+        };
+
+        window.fmTreeOpen = function(id) {
+            fm.path = fmPathTo(id);
+            fm.searchResults = null; fm.searchTerm = '';
+            fmLoad();
+        };
+
+        // ---- 格狀檢視縮圖：依序向中繼服務取得（每次 2 張），結果快取 ----
+        let fmThumbRunning = false;
+        async function fmLoadThumbs() {
+            if (fmThumbRunning || fm.view !== 'grid') return;
+            fmThumbRunning = true;
+            try {
+                const worker = async () => {
+                    let el;
+                    while ((el = document.querySelector('#fm-content [data-thumb]:not([data-thumb-busy])'))) {
+                        el.setAttribute('data-thumb-busy', '1');
+                        const id = el.dataset.thumb;
+                        let url = null;
+                        try { url = await driveApi.thumb(id); } catch (e) { url = null; }
+                        fmThumbCache.set(id, url);
+                        document.querySelectorAll(`#fm-content [data-thumb="${id}"]`).forEach(x => {
+                            if (url) x.outerHTML = `<img src="${url}" alt="" class="w-full h-full object-cover">`;
+                            else x.removeAttribute('data-thumb');
+                        });
+                    }
+                };
+                await Promise.all([worker(), worker()]);
+            } finally { fmThumbRunning = false; }
         }
 
         // 選取狀態改變時只更新樣式與動作列，不重繪整個清單（重繪會讓雙擊失效）
@@ -3340,43 +3337,16 @@
         }
 
         function fmRenderGate() {
-            const btn = (label, onclick, primary = true) => `<button type="button" onclick="${onclick}" class="${primary ? 'bg-indigo-600 hover:bg-indigo-700 text-white' : 'border border-slate-200 text-slate-700 hover:bg-slate-50'} font-bold text-sm px-5 py-3 rounded-xl">${label}</button>`;
             let body;
             if (fm.status === 'connecting') {
-                body = `<div class="w-10 h-10 border-4 border-indigo-200 border-t-indigo-600 rounded-full animate-spin mb-4"></div><p class="font-bold text-slate-600">正在連線 Google 雲端硬碟…</p><p class="text-xs text-slate-400 mt-1">若跳出 Google 登入視窗，請選擇有檔案庫權限的帳號</p>`;
-            } else if (fm.status === 'setup' && READ_ONLY) {
-                body = `<h2 class="text-xl font-extrabold text-slate-800">尚無可檢視的檔案庫</h2>
-                    <p class="text-sm text-slate-500 mt-2 max-w-md">${fm.error ? escapeHtml(fm.error) : '專案檔案庫尚未設定，請洽系統管理者。'}</p>`;
-            } else if (fm.status === 'setup') {
-                body = `
-                    <h2 class="text-xl font-extrabold text-slate-800">設定專案檔案庫</h2>
-                    <p class="text-sm text-slate-500 mt-2 max-w-md">檔案庫是 Google 雲端硬碟中的一個資料夾，所有檔案實際存在那裡。設定一次後，團隊成員只要該資料夾有共用權限，就能在這裡使用。</p>
-                    ${fm.error ? `<p class="text-sm text-rose-600 bg-rose-50 rounded-xl px-4 py-3 mt-4 max-w-md text-left">${escapeHtml(fm.error)}</p>` : ''}
-                    <div class="grid sm:grid-cols-2 gap-3 mt-6 w-full max-w-xl text-left">
-                        <div class="border border-slate-200 rounded-2xl p-5">
-                            <p class="font-extrabold text-slate-800">建立新的檔案庫</p>
-                            <p class="text-xs text-slate-500 mt-1 mb-4">在你的雲端硬碟建立「CIER_專案檔案庫」，可附上常用工程資料夾（契約文件、施工計畫、設計圖說、會議紀錄…），之後可自由增刪改名。</p>
-                            <div class="flex flex-col gap-2">
-                                ${btn('建立並附上預設資料夾', 'window.fmCreateLibrary(true)')}
-                                ${btn('建立空白檔案庫', 'window.fmCreateLibrary(false)', false)}
-                            </div>
-                        </div>
-                        <div class="border border-slate-200 rounded-2xl p-5">
-                            <p class="font-extrabold text-slate-800">連結既有資料夾</p>
-                            <p class="text-xs text-slate-500 mt-1 mb-4">已經有團隊共用的雲端資料夾（含共用雲端硬碟）時，貼上資料夾網址即可直接當作檔案庫。</p>
-                            ${btn('貼上資料夾網址', 'window.fmLinkLibrary()', false)}
-                        </div>
-                    </div>`;
+                body = `<div class="w-10 h-10 border-4 border-indigo-200 border-t-indigo-600 rounded-full animate-spin mb-4"></div><p class="font-bold text-slate-600">正在開啟專案檔案庫…</p>`;
+            } else if (!FILE_API_URL) {
+                body = `<h2 class="text-xl font-extrabold text-slate-800">檔案庫服務尚未設定</h2>
+                    <p class="text-sm text-slate-500 mt-2 max-w-md">請系統管理者部署檔案庫中繼服務（apps-script/Code.gs），並將網址填入程式中的 FILE_API_URL。</p>`;
             } else {
-                body = `
-                    <div class="w-16 h-16 rounded-2xl bg-indigo-50 flex items-center justify-center mb-4">
-                        <svg class="w-8 h-8 text-indigo-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"></path></svg>
-                    </div>
-                    <h2 class="text-xl font-extrabold text-slate-800">專案檔案管理</h2>
-                    <p class="text-sm text-slate-500 mt-2 max-w-md">檔案存放在 Google 雲端硬碟的專案檔案庫。請先用 Google 帳號登入，登入一次約可使用 1 小時，逾時再按一次即可。</p>
-                    ${fm.status === 'error' ? `<p class="text-sm text-rose-600 bg-rose-50 rounded-xl px-4 py-3 mt-4 max-w-md">連線失敗：${escapeHtml(fm.error)}</p>` : ''}
-                    <div class="mt-6">${btn(projectInfo.googleClientId || READ_ONLY ? '連線 Google 雲端硬碟' : '前往設定 Google Client ID', 'window.fmConnect()')}</div>
-                    ${READ_ONLY ? '<p class="text-xs text-slate-400 mt-3">唯讀模式：只能瀏覽、預覽與下載，不會修改雲端硬碟中的檔案</p>' : ''}`;
+                body = `<h2 class="text-xl font-extrabold text-slate-800">無法開啟專案檔案庫</h2>
+                    <p class="text-sm text-rose-600 bg-rose-50 rounded-xl px-4 py-3 mt-4 max-w-md">${escapeHtml(fm.error || '未知錯誤')}</p>
+                    <button type="button" onclick="window.fmRetry()" class="mt-6 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm px-5 py-3 rounded-xl">重新連線</button>`;
             }
             return `<div class="flex-1 flex flex-col items-center justify-center text-center p-8">${body}</div>`;
         }
@@ -3409,7 +3379,7 @@
             const rows = items.map(it => {
                 const selected = fm.selected.has(it.id);
                 const loc = inSearch ? `<span class="block text-[11px] text-slate-400 truncate">${escapeHtml(fmLocationOf(it))}</span>` : '';
-                return `<div ${fmItemAttrs(it)} class="fm-item group grid grid-cols-[auto_1fr_auto] md:grid-cols-[auto_minmax(0,1fr)_9rem_8rem_6rem_auto] items-center gap-3 px-2 md:px-3 py-2 rounded-xl hover:bg-slate-50 cursor-default ${selected ? 'is-selected' : ''}">
+                return `<div ${fmItemAttrs(it)} class="fm-item group grid grid-cols-[auto_1fr_auto] md:grid-cols-[auto_minmax(0,1fr)_9rem_6rem_auto] items-center gap-3 px-2 md:px-3 py-2 rounded-xl hover:bg-slate-50 cursor-default ${selected ? 'is-selected' : ''}">
                     <input type="checkbox" class="fm-check ${selected || isTouch ? '' : 'md:opacity-0 group-hover:opacity-100'}" ${selected ? 'checked' : ''} data-check="${it.id}" aria-label="選取 ${escapeHtml(it.name)}">
                     <div class="flex items-center gap-3 min-w-0">
                         ${fmIcon(it)}
@@ -3420,14 +3390,13 @@
                         </div>
                     </div>
                     <span class="hidden md:block text-xs text-slate-500">${fmFmtTime(it.modifiedTime)}</span>
-                    <span class="hidden md:block text-xs text-slate-500 truncate">${escapeHtml(it.lastModifyingUser?.displayName || '—')}</span>
                     <span class="hidden md:block text-xs text-slate-500 text-right">${fmIsFolder(it) ? '—' : fmFmtSize(it.size)}</span>
                     <button type="button" data-more="${it.id}" class="w-9 h-9 rounded-lg hover:bg-slate-200 flex items-center justify-center text-slate-500" aria-label="更多動作"><svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg></button>
                 </div>`;
             }).join('');
-            return `<div class="hidden md:grid grid-cols-[auto_minmax(0,1fr)_9rem_8rem_6rem_auto] items-center gap-3 px-3 py-2 text-xs text-slate-400 border-b border-slate-100 mb-1">
+            return `<div class="hidden md:grid grid-cols-[auto_minmax(0,1fr)_9rem_6rem_auto] items-center gap-3 px-3 py-2 text-xs text-slate-400 border-b border-slate-100 mb-1">
                     <input type="checkbox" class="fm-check" ${allChecked ? 'checked' : ''} onchange="window.fmSelectAll(this.checked)" aria-label="全選">
-                    ${head('name', '名稱')}${head('modifiedTime', '修改時間')}<span class="font-bold">修改者</span>${head('size', '檔案大小', 'justify-end')}<span class="w-9"></span>
+                    ${head('name', '名稱')}${head('modifiedTime', '修改時間')}${head('size', '檔案大小', 'justify-end')}<span class="w-9"></span>
                 </div>${rows}`;
         }
 
@@ -3435,9 +3404,12 @@
             const folders = items.filter(fmIsFolder), files = items.filter(i => !fmIsFolder(i));
             const card = (it) => {
                 const selected = fm.selected.has(it.id);
-                const thumb = !fmIsFolder(it) && it.thumbnailLink
-                    ? `<img src="${escapeHtml(it.thumbnailLink)}" alt="" loading="lazy" referrerpolicy="no-referrer" class="w-full h-full object-cover" onerror="this.replaceWith(Object.assign(document.createElement('span'),{innerHTML:this.dataset.fallback}))" data-fallback="${escapeHtml(fmIcon(it, 'lg'))}">`
-                    : fmIcon(it, 'lg');
+                const t = fmTypeInfo(it);
+                const wantsThumb = !fmIsFolder(it) && (t.previewable === 'image' || t.previewable === 'pdf');
+                const cached = fmThumbCache.get(it.id);
+                const thumb = wantsThumb && cached
+                    ? `<img src="${cached}" alt="" class="w-full h-full object-cover">`
+                    : `<span ${wantsThumb && cached !== null ? `data-thumb="${it.id}"` : ''}>${fmIcon(it, 'lg')}</span>`;
                 if (fmIsFolder(it)) {
                     return `<div ${fmItemAttrs(it)} class="fm-item group flex items-center gap-3 px-3 py-3 rounded-xl border border-slate-200 bg-slate-50/60 hover:bg-slate-100 ${selected ? 'is-selected !border-indigo-300' : ''}">
                         <input type="checkbox" class="fm-check absolute top-1.5 left-1.5 ${selected || isTouch ? '' : 'opacity-0 group-hover:opacity-100'}" ${selected ? 'checked' : ''} data-check="${it.id}" aria-label="選取 ${escapeHtml(it.name)}">
@@ -3771,7 +3743,7 @@
             const root = fm.path[0];
             fmShowMenu(e, `<p class="px-4 pt-1.5 pb-2 text-[11px] text-slate-400">目前檔案庫：<b class="text-slate-600">${escapeHtml(root?.name || '')}</b></p>`
                 + fmMenuItem('在 Google 雲端硬碟開啟檔案庫', 'openRootInDrive', MI.drive)
-                + (READ_ONLY ? '' : fmMenuItem('更換檔案庫資料夾', 'changeLibrary', MI.gear)));
+                );
         };
 
         window.fmCloseMenuAnd = function(action) {
@@ -3780,8 +3752,7 @@
             if (action === 'uploadFiles') return document.getElementById('fm-file-input').click();
             if (action === 'uploadFolder') return document.getElementById('fm-folder-input').click();
             if (action === 'defaults') return window.fmAddDefaultFolders();
-            if (action === 'openRootInDrive') return window.open(`https://drive.google.com/drive/folders/${fm.path[0].id}`, '_blank', 'noopener');
-            if (action === 'changeLibrary') return window.fmChangeLibrary();
+            if (action === 'openRootInDrive') return window.open(fm.rootUrl || `https://drive.google.com/drive/folders/${fm.path[0].id}`, '_blank', 'noopener');
             window.fmAction(action);
         };
 
@@ -3810,6 +3781,7 @@
                     fm.index = null;
                     window.showToast('已重新命名');
                     fmRender();
+                    fmRefreshTree(false);
                 } catch (err) { if (err.message !== 'unauthorized') window.showToast('重新命名失敗：' + err.message); }
                 return;
             }
@@ -3844,6 +3816,7 @@
                 fm.index = null;
                 fm.selected.clear(); fm.selected.add(f.id);
                 fmRender();
+                fmRefreshTree(false);
                 window.showToast(`已建立資料夾「${name}」`);
             } catch (err) { if (err.message !== 'unauthorized') window.showToast('建立失敗：' + err.message); }
         };
@@ -3858,6 +3831,7 @@
                 for (const n of todo) fm.items.push(await driveApi.createFolder(n, fm.path[0].id));
                 fm.index = null;
                 fmRender();
+                fmRefreshTree(false);
                 window.showToast(`已建立 ${todo.length} 個資料夾`);
             } catch (err) { if (err.message !== 'unauthorized') window.showToast('建立失敗：' + err.message); }
         };
@@ -3908,7 +3882,7 @@
                 };
                 const load = async () => {
                     loading = true; render();
-                    try { folders = (await driveApi.query(`'${path[path.length - 1].id}' in parents and mimeType='${FM_FOLDER_MIME}' and trashed=false`)).sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant', { numeric: true })); }
+                    try { folders = (await driveApi.listFolders(path[path.length - 1].id)).sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant', { numeric: true })); }
                     catch (err) { folders = []; }
                     loading = false; render();
                 };
@@ -3965,8 +3939,7 @@
                 for (const d of dirs) {
                     key += d + '/';
                     if (!folderCache.has(key)) {
-                        const existing = (await driveApi.query(`'${parent}' in parents and name='${d.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}' and mimeType='${FM_FOLDER_MIME}' and trashed=false`))[0];
-                        folderCache.set(key, existing ? existing.id : (await driveApi.createFolder(d, parent)).id);
+                        folderCache.set(key, (await driveApi.ensureFolder(d, parent)).id);
                     }
                     parent = folderCache.get(key);
                 }
@@ -4035,20 +4008,11 @@
             fmRenderUploads();
         };
 
-        // ---- 搜尋：一次讀取整個檔案庫的樹狀結構（每批最多 30 個資料夾一起查），2 分鐘內重複搜尋使用快取 ----
+        // ---- 檔案庫索引（資料夾樹與搜尋用）：一次向中繼服務取回整個檔案庫，2 分鐘內使用快取 ----
         async function fmBuildIndex() {
             if (fm.index && Date.now() - fm.index.at < 120000) return fm.index;
-            const items = new Map();
-            let frontier = [fm.path[0].id];
-            while (frontier.length) {
-                const next = [];
-                for (let i = 0; i < frontier.length; i += 30) {
-                    const children = await driveApi.listMany(frontier.slice(i, i + 30));
-                    children.forEach(c => { items.set(c.id, c); if (fmIsFolder(c)) next.push(c.id); });
-                }
-                frontier = next;
-            }
-            fm.index = { at: Date.now(), items };
+            const all = await driveApi.index();
+            fm.index = { at: Date.now(), items: new Map(all.map(i => [i.id, i])) };
             return fm.index;
         }
 
@@ -4330,7 +4294,7 @@
                     <span class="text-xs shrink-0 ${f.status === 'error' ? 'text-rose-600' : f.status === 'done' ? 'text-emerald-600' : 'text-slate-400'}">${f.status === 'uploading' ? Math.round(f.progress * 100) + '%' : f.status === 'done' ? '已上傳' : f.status === 'error' ? '失敗' : '待上傳・' + fmFmtSize(f.file.size)}</span>
                     ${f.status === 'pending' || f.status === 'error' ? `<button type="button" onclick="window.evtRemoveNewFile(${i})" class="w-8 h-8 rounded-lg hover:bg-rose-50 text-slate-400 hover:text-rose-600 flex items-center justify-center shrink-0" aria-label="移除 ${escapeHtml(f.file.name)}"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg></button>` : ''}
                 </li>`).join('');
-            const libReady = !!projectInfo.fileRootFolderId;
+            const libReady = !!FILE_API_URL;
 
             document.getElementById('evt-modal-body').innerHTML = `
                 <div class="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-3 items-end">
@@ -4370,9 +4334,9 @@
                         </label>
                     </div>
                     <div id="evt-drop" class="border-2 border-dashed border-slate-200 rounded-xl px-3 ${existing || pending ? 'py-1' : 'py-5'} transition-colors">
-                        ${existing || pending ? `<ul class="divide-y divide-slate-100">${existing}${pending}</ul>` : `<p class="text-center text-xs text-slate-400">${libReady ? '把檔案拖曳到這裡，或按「加入附件」' : '尚未設定專案檔案庫，請先到「檔案管理」分頁完成設定後即可上傳附件'}</p>`}
+                        ${existing || pending ? `<ul class="divide-y divide-slate-100">${existing}${pending}</ul>` : `<p class="text-center text-xs text-slate-400">${libReady ? '把檔案拖曳到這裡，或按「加入附件」' : '檔案庫服務尚未設定，暫時無法上傳附件'}</p>`}
                     </div>
-                    <p class="text-[11px] text-slate-400 mt-1.5">附件存放於 Google 雲端硬碟專案檔案庫「${EVT_ATTACH_FOLDER}／日期」資料夾，上傳時需登入 Google。</p>
+                    <p class="text-[11px] text-slate-400 mt-1.5">附件存放於 Google 雲端硬碟專案檔案庫「${EVT_ATTACH_FOLDER}／日期」資料夾，單檔上限 ${FM_MAX_UPLOAD_MB}MB。</p>
                 </div>`;
 
             // 類別色塊
@@ -4409,12 +4373,16 @@
 
         // 取得（或建立）某日期的附件資料夾：檔案庫 / 重要事紀附件 / YYYY-MM-DD
         const evtFolderCache = new Map();
+        // 檔案庫根目錄 id（檔案管理分頁尚未開啟時向中繼服務查詢）
+        async function fmRootId() {
+            if (fm.path[0]?.id) return fm.path[0].id;
+            const root = await driveApi.info();
+            return root.id;
+        }
         async function evtEnsureFolder(dateStr) {
             if (evtFolderCache.has(dateStr)) return evtFolderCache.get(dateStr);
-            const find = async (name, parent) => (await driveApi.query(`'${parent}' in parents and name='${name}' and mimeType='${FM_FOLDER_MIME}' and trashed=false`))[0]
-                || await driveApi.createFolder(name, parent);
-            const base = await find(EVT_ATTACH_FOLDER, projectInfo.fileRootFolderId);
-            const day = await find(dateStr, base.id);
+            const base = await driveApi.ensureFolder(EVT_ATTACH_FOLDER, (await fmRootId()));
+            const day = await driveApi.ensureFolder(dateStr, base.id);
             evtFolderCache.set(dateStr, day.id);
             return day.id;
         }
@@ -4438,8 +4406,7 @@
             evtRenderForm();
             try {
                 if (needDrive) {
-                    if (!projectInfo.fileRootFolderId) throw new Error('尚未設定專案檔案庫');
-                    if (!accessToken) await requestDriveToken();
+                    if (!FILE_API_URL) throw new Error('尚未設定檔案庫服務');
                 }
                 // 1. 上傳新附件
                 const pending = evtState.newFiles.filter(f => f.status !== 'done');
@@ -4505,7 +4472,6 @@
             if (!ok) return;
             try {
                 if (n) {
-                    if (!accessToken) await requestDriveToken();
                     for (const a of e.attachments) await driveApi.trash(a.id).catch(() => {});
                 }
                 if (currentUser && eventsColRef) await deleteDoc(doc(eventsColRef, id));
@@ -4523,7 +4489,6 @@
             const e = projectEvents.find(x => x.id === id);
             const a = e?.attachments?.[i];
             if (!a) return;
-            if (!accessToken) { window.open(a.webViewLink || `https://drive.google.com/file/d/${a.id}/view`, '_blank', 'noopener'); return; }
             fmPreviewItems = e.attachments.map(x => ({ ...x, size: x.size, modifiedTime: e.updatedAt }));
             fmPreviewIndex = i;
             lightboxMode = 'file';
@@ -4564,13 +4529,157 @@
                 photoUploadToDate: asyncBlock, lightboxDelete: asyncBlock,
                 evtOpenModal: block, evtSave: asyncBlock, evtDelete: asyncBlock,
                 fmNewFolder: asyncBlock, fmUploadFiles: asyncBlock, fmAddDefaultFolders: asyncBlock,
-                fmCreateLibrary: asyncBlock, fmLinkLibrary: asyncBlock, fmChangeLibrary: block
+                fmRetry: window.fmRetry
             });
             const origAction = window.fmAction;
             window.fmAction = (action) => (['rename', 'move', 'delete'].includes(action) ? block() : origAction(action));
             // 戰情面板的照片空白區原本點擊即開啟上傳
             const empty = document.getElementById('panel-photo-empty');
             if (empty) { empty.removeAttribute('onclick'); empty.classList.remove('cursor-pointer'); }
+        }
+
+        // =====================================================================
+        // 逐日進度檢討表（參考 PMIS「進度資訊列表」）
+        // 預定進度採當月計畫值（與進度差異 KPI 相同）；實際進度當日有填用當日值，否則沿用前一筆
+        // =====================================================================
+        const reviewState = {
+            view: null, lastDate: null,
+            open: (() => { try { return localStorage.getItem('review-open') !== '0'; } catch (e) { return true; } })()
+        };
+
+        window.reviewToggle = function() {
+            reviewState.open = !reviewState.open;
+            try { localStorage.setItem('review-open', reviewState.open ? '1' : '0'); } catch (e) {}
+            renderReview();
+        };
+        window.reviewShiftMonth = function(delta) {
+            const d = new Date(reviewState.view.y, reviewState.view.m + delta, 1);
+            reviewState.view = { y: d.getFullYear(), m: d.getMonth() };
+            renderReview();
+        };
+
+        function reviewRows(y, m) {
+            const mStr = String(m + 1).padStart(2, '0');
+            const days = new Date(y, m + 1, 0).getDate();
+            const monthIdx = monthLabels.indexOf(`${y - 1911}/${m + 1}`);
+            const planned = monthIdx !== -1 ? (plannedProgress[monthIdx] || 0) : null;
+            const startWestern = window.minguoToWestern(projectInfo.startDate) || '0000-00-00';
+
+            // 前一個月月底的實際進度，作為本月第一天「當日增加」與「沿用」的基準
+            let prevActual = null;
+            const prevKeys = Object.keys(dailyOverrides).filter(k => k < `${y}-${mStr}-01` && dailyOverrides[k]?.actualProgress !== undefined && dailyOverrides[k]?.actualProgress !== '').sort();
+            if (prevKeys.length) prevActual = parseFloat(dailyOverrides[prevKeys[prevKeys.length - 1]].actualProgress) || 0;
+
+            const rows = [];
+            for (let d = 1; d <= days; d++) {
+                const key = `${y}-${mStr}-${String(d).padStart(2, '0')}`;
+                const ov = dailyOverrides[key];
+                const future = key > todayStr;
+                const beforeStart = key < startWestern;
+                const hasLog = !!ov && !!(ov.labor || ov.equip || ov.const || ov.weather || (ov.photos && ov.photos.length) || ov.photoCount > 0);
+                const own = ov && ov.actualProgress !== undefined && ov.actualProgress !== '' && !isNaN(parseFloat(ov.actualProgress));
+                let actual = own ? parseFloat(ov.actualProgress) : prevActual;
+                const delta = (actual !== null && prevActual !== null && !future) ? Math.round((actual - prevActual) * 100) / 100 : null;
+                const diff = (actual !== null && planned !== null && !future) ? Math.round((actual - planned) * 100) / 100 : null;
+                rows.push({
+                    key, d, dow: parseLocalDate(key).getDay(), weather: ov?.weather || '',
+                    future, beforeStart, hasLog, own, actual: future ? null : actual, planned, diff, delta,
+                    missing: !future && !beforeStart && !hasLog,
+                    regress: delta !== null && delta < 0
+                });
+                if (actual !== null && !future) prevActual = actual;
+            }
+            return { rows, planned };
+        }
+
+        function renderReview() {
+            const card = document.getElementById('review-card');
+            if (!card) return;
+            if (!reviewState.view || reviewState.lastDate !== currentSelectedDate) {
+                const sd = parseLocalDate(currentSelectedDate);
+                if (reviewState.lastDate !== currentSelectedDate) reviewState.view = { y: sd.getFullYear(), m: sd.getMonth() };
+                reviewState.lastDate = currentSelectedDate;
+            }
+            const { y, m } = reviewState.view;
+            const { rows, planned } = reviewRows(y, m);
+            const past = rows.filter(r => !r.future && !r.beforeStart);
+            const behind = past.filter(r => r.diff !== null && r.diff < 0).length;
+            const missing = rows.filter(r => r.missing).length;
+            const regress = rows.filter(r => r.regress).length;
+            const firstA = past.find(r => r.actual !== null);
+            const lastA = [...past].reverse().find(r => r.actual !== null);
+            const gain = rows.reduce((s, r) => s + (r.delta && r.delta > 0 ? r.delta : 0), 0) - rows.reduce((s, r) => s + (r.delta && r.delta < 0 ? -r.delta : 0), 0);
+            const fmt = (v, sign) => v === null ? '—' : `${sign && v > 0 ? '+' : ''}${v.toFixed(2)}%`;
+            const chip = (label, val, tone) => `<span class="inline-flex items-center gap-1 text-xs font-bold px-2.5 py-1 rounded-lg ${tone}">${label} ${val}</span>`;
+
+            const head = `
+                <div class="flex flex-wrap items-center justify-between gap-3 p-5 ${reviewState.open ? 'pb-3' : ''}">
+                    <button type="button" onclick="window.reviewToggle()" class="flex items-center gap-2 text-left" aria-expanded="${reviewState.open}" aria-controls="review-body">
+                        <svg class="w-4 h-4 text-slate-400 transition-transform ${reviewState.open ? 'rotate-90' : ''}" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 5l7 7-7 7"></path></svg>
+                        <span class="font-extrabold text-slate-800 text-[15px]">逐日進度檢討表</span>
+                    </button>
+                    <div class="flex items-center gap-1">
+                        <button type="button" onclick="window.reviewShiftMonth(-1)" class="w-9 h-9 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center" aria-label="上個月"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"></path></svg></button>
+                        <span class="font-bold text-sm text-slate-700 min-w-[6.5rem] text-center">${y - 1911} 年 ${m + 1} 月</span>
+                        <button type="button" onclick="window.reviewShiftMonth(1)" class="w-9 h-9 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center" aria-label="下個月"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg></button>
+                    </div>
+                    <div class="w-full flex flex-wrap gap-1.5">
+                        ${chip('當月預定', planned === null ? '不在計畫期間' : planned.toFixed(2) + '%', 'bg-slate-100 text-slate-600')}
+                        ${chip('月增加', (firstA ? fmt(Math.round(gain * 100) / 100, true) : '—'), 'bg-indigo-50 text-indigo-700')}
+                        ${chip('落後', behind + ' 天', behind ? 'bg-rose-50 text-rose-600' : 'bg-slate-100 text-slate-500')}
+                        ${chip('未填', missing + ' 天', missing ? 'bg-rose-50 text-rose-600' : 'bg-slate-100 text-slate-500')}
+                        ${chip('倒退', regress + ' 天', regress ? 'bg-amber-50 text-amber-700' : 'bg-slate-100 text-slate-500')}
+                        ${lastA ? chip('月底差異', fmt(lastA.diff, true), lastA.diff < 0 ? 'bg-rose-50 text-rose-600' : 'bg-emerald-50 text-emerald-700') : ''}
+                    </div>
+                </div>`;
+
+            if (!reviewState.open) { card.innerHTML = head; return; }
+
+            const WD = ['日', '一', '二', '三', '四', '五', '六'];
+            const body = rows.map(r => {
+                const sel = r.key === currentSelectedDate;
+                const rowTone = r.future || r.beforeStart ? 'text-slate-300' : r.missing ? 'bg-slate-50/80' : '';
+                const tags = [
+                    r.missing ? '<span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-100 text-rose-600">未填</span>' : '',
+                    r.regress ? '<span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-700">倒退</span>' : '',
+                    (!r.future && !r.beforeStart && !r.own && r.actual !== null) ? '<span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-400">沿用</span>' : ''
+                ].join('');
+                const diffCell = r.diff === null ? '—' : fmt(r.diff, true);
+                const diffTone = r.diff === null ? '' : r.diff < 0 ? 'bg-rose-50 text-rose-600 font-bold' : r.diff > 0 ? 'text-emerald-600 font-bold' : '';
+                const deltaTone = r.delta === null ? '' : r.delta < 0 ? 'text-amber-600 font-bold' : r.delta > 0 ? 'text-indigo-600' : 'text-slate-400';
+                return `<tr class="${rowTone} ${sel ? 'outline outline-2 -outline-offset-2 outline-indigo-400' : ''} border-b border-slate-100 last:border-0">
+                    <td class="px-3 py-2 whitespace-nowrap">
+                        <button type="button" onclick="window.changeDate('${r.key}', true)" class="font-mono text-[13px] hover:underline ${r.dow === 0 || r.dow === 6 ? 'text-rose-500' : ''}" ${r.future ? 'tabindex="-1"' : ''}>${m + 1}/${String(r.d).padStart(2, '0')}（${WD[r.dow]}）</button>
+                    </td>
+                    <td class="px-2 py-2 text-center whitespace-nowrap">${r.weather ? `<span title="${escapeHtml(r.weather)}">${weatherIcon(r.weather)}</span>` : ''}</td>
+                    <td class="px-3 py-2 text-right font-mono whitespace-nowrap">${r.future || r.planned === null ? '—' : r.planned.toFixed(2) + '%'}</td>
+                    <td class="px-3 py-2 text-right font-mono whitespace-nowrap ${r.own ? 'text-slate-800 font-semibold' : 'text-slate-400'}">${r.actual === null ? '—' : r.actual.toFixed(2) + '%'}</td>
+                    <td class="px-3 py-2 text-right font-mono whitespace-nowrap ${diffTone}">${diffCell}</td>
+                    <td class="px-3 py-2 text-right font-mono whitespace-nowrap ${deltaTone}">${r.delta === null ? '—' : fmt(r.delta, true)}</td>
+                    <td class="px-3 py-2"><div class="flex gap-1 flex-wrap">${tags}</div></td>
+                </tr>`;
+            }).join('');
+
+            card.innerHTML = head + `
+                <div id="review-body" class="border-t border-slate-100">
+                    <div class="overflow-auto max-h-[28rem]">
+                        <table class="w-full min-w-[36rem] text-sm">
+                            <thead class="sticky top-0 bg-white z-[1] shadow-[0_1px_0_#e2e8f0]">
+                                <tr class="text-[11px] text-slate-400 font-bold whitespace-nowrap">
+                                    <th class="px-3 py-2 text-left">日期</th>
+                                    <th class="px-2 py-2 text-center">天氣</th>
+                                    <th class="px-3 py-2 text-right">預定進度</th>
+                                    <th class="px-3 py-2 text-right">實際進度</th>
+                                    <th class="px-3 py-2 text-right">差異</th>
+                                    <th class="px-3 py-2 text-right">當日增加</th>
+                                    <th class="px-3 py-2 text-left">標示</th>
+                                </tr>
+                            </thead>
+                            <tbody>${body}</tbody>
+                        </table>
+                    </div>
+                    <p class="px-5 py-3 text-[11px] text-slate-400 border-t border-slate-100">預定進度採當月計畫值（與上方進度差異相同）；當日未填實際進度時沿用前一筆（灰字「沿用」）。差異為負標紅底，實際進度比前一天低標「倒退」，開工後至今天沒有任何填報標「未填」。點日期可切換戰情到該日。</p>
+                </div>`;
         }
 
         // 手機窄螢幕時，S-Curve 的圖例移到標題下方，避免與標題重疊
