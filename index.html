@@ -236,6 +236,20 @@
 
             <!-- 進度 S-Curve -->
             <div class="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-5 transition-all duration-300 hover:shadow-md">
+                <div class="flex flex-wrap items-start justify-between gap-2 mb-1">
+                    <div>
+                        <h3 class="text-[15px] font-extrabold text-slate-900">工程進度累計管制圖 (S-Curve)</h3>
+                        <p id="scurve-note" class="text-[11px] text-slate-400 mt-0.5">完整期程</p>
+                    </div>
+                    <div class="flex items-center gap-2">
+                        <div class="inline-flex rounded-lg bg-slate-100 p-0.5 text-xs font-bold" role="group" aria-label="S-Curve 時間刻度">
+                            <button type="button" data-scale="day" onclick="setSCurveScale('day')" class="scurve-scale px-3 py-1.5 rounded-md">日</button>
+                            <button type="button" data-scale="month" onclick="setSCurveScale('month')" class="scurve-scale px-3 py-1.5 rounded-md">月</button>
+                            <button type="button" data-scale="year" onclick="setSCurveScale('year')" class="scurve-scale px-3 py-1.5 rounded-md">年</button>
+                        </div>
+                        <button type="button" onclick="resetSCurveZoom()" class="text-xs font-bold text-slate-500 hover:text-indigo-600 px-2 py-1.5" title="回到預設顯示範圍">重設縮放</button>
+                    </div>
+                </div>
                 <div id="progress-chart" class="chart-container"></div>
             </div>
 
@@ -627,6 +641,115 @@
                 return best ? parseFloat(dailyOverrides[best].vendorPlanned) : null;
             });
         }
+
+        // ---- S-Curve：完整期程，可切換 日／月／年 刻度並以滑鼠滾輪、手指或下方拉桿縮放 ----
+        let sCurveScale = 'month';
+        let sCurveRenderedScale = null;
+        const SCURVE_SCALE_LABEL = { day: '日', month: '月', year: '年' };
+        const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        const rocShort = (s) => { const [y, m, d] = s.split('-').map(Number); return `${y - 1911}/${m}/${d}`; };
+
+        // 以時間軸繪製，三種刻度的點都落在真實日期上：
+        // 日＝每日點（契約預定在各月月底節點間線性內插）；月＝各月月底（實際／廠商取當月最後一筆）；年＝各年年底（實際／廠商取當年最後一筆）
+        function sCurveData() {
+            const keys = Object.keys(dailyOverrides).filter(k => k <= todayStr).sort();
+            const actualKeys = keys.filter(k => hasNum(dailyOverrides[k]?.actualProgress));
+            const vendorKeys = Object.keys(dailyOverrides).filter(k => hasNum(dailyOverrides[k]?.vendorPlanned)).sort();
+            const lastDate = actualKeys[actualKeys.length - 1] || null;
+            const firstDate = actualKeys[0] || null;
+            const monthEnds = monthLabels.map(l => { const [ry, rm] = l.split('/').map(Number); return ymd(new Date(ry + 1911, rm, 0)); });
+            const first = planStructure[0];
+            const planStart = ymd(new Date(first.year + 1911, first.months[0] - 1, 1));
+            const planEnd = monthEnds[monthEnds.length - 1];
+            const val = (k, f) => parseFloat(dailyOverrides[k][f]);
+            // 依分組鍵取每組最後一筆
+            const lastPerGroup = (ks, f, groupOf) => { const m = new Map(); ks.forEach(k => m.set(groupOf(k), k)); return [...m.values()].map(k => [k, val(k, f)]); };
+
+            let planned, actual, vendor;
+            if (sCurveScale === 'day') {
+                planned = []; actual = actualKeys.map(k => [k, val(k, 'actualProgress')]); vendor = vendorKeys.map(k => [k, val(k, 'vendorPlanned')]);
+                let prevEnd = new Date(planStart + 'T00:00'); prevEnd.setDate(prevEnd.getDate() - 1);
+                let prevVal = 0;
+                monthEnds.forEach((me, i) => {
+                    const end = new Date(me + 'T00:00'), target = plannedProgress[i] || 0;
+                    for (let d = new Date(prevEnd); d <= end; d.setDate(d.getDate() + 1)) {
+                        if (d.getTime() === prevEnd.getTime() && i > 0) continue;
+                        const t = (d - prevEnd) / (end - prevEnd);
+                        planned.push([ymd(d), +(prevVal + (target - prevVal) * t).toFixed(2)]);
+                    }
+                    prevEnd = end; prevVal = target;
+                });
+            } else if (sCurveScale === 'month') {
+                planned = [[planStart, 0], ...monthEnds.map((d, i) => [d, plannedProgress[i]])];
+                actual = lastPerGroup(actualKeys, 'actualProgress', k => k.slice(0, 7));
+                vendor = lastPerGroup(vendorKeys, 'vendorPlanned', k => k.slice(0, 7));
+            } else {
+                const yearEnd = new Map(); monthEnds.forEach((d, i) => yearEnd.set(d.slice(0, 4), [d, plannedProgress[i]]));
+                planned = [[planStart, 0], ...yearEnd.values()];
+                actual = lastPerGroup(actualKeys, 'actualProgress', k => k.slice(0, 4));
+                vendor = lastPerGroup(vendorKeys, 'vendorPlanned', k => k.slice(0, 4));
+            }
+            return { planned, actual, vendor, lastDate, firstDate, planStart, planEnd };
+        }
+
+        const DAY_MS = 86400000;
+        function sCurveDefaultZoom(data) {
+            // 日刻度預設聚焦在有填報的期間（前後各留一段），月／年刻度看全期
+            if (sCurveScale !== 'day' || !data.firstDate) return { startValue: data.planStart, endValue: data.planEnd };
+            const s = new Date(data.firstDate + 'T00:00'); s.setDate(s.getDate() - 20);
+            const e = new Date(data.lastDate + 'T00:00'); e.setDate(e.getDate() + 45);
+            return { startValue: ymd(s), endValue: ymd(e) };
+        }
+
+        function sCurveAxisLabel(value) {
+            const d = new Date(value), y = d.getFullYear() - 1911, m = d.getMonth() + 1;
+            if (sCurveScale === 'year') return `${y}年1月`;
+            if (sCurveScale === 'month') return m === 1 ? `${y}/${m}` : `${m}月`;
+            return d.getDate() === 1 ? `${y}/${m}/1` : `${m}/${d.getDate()}`;
+        }
+
+        function renderSCurve(forceZoom = false) {
+            if (!charts.progress) return;
+            const data = sCurveData();
+            const isDay = sCurveScale === 'day';
+            const scaleChanged = sCurveRenderedScale !== sCurveScale;
+            const sym = isDay ? { showSymbol: false } : { showSymbol: true };
+            const option = {
+                xAxis: { type: 'time', min: data.planStart, max: data.planEnd,
+                         minInterval: isDay ? DAY_MS : sCurveScale === 'month' ? 28 * DAY_MS : 365 * DAY_MS,
+                         axisLabel: { formatter: sCurveAxisLabel, color: '#64748b', fontSize: 10, hideOverlap: true } },
+                series: [
+                    { name: '契約預定', data: data.planned, smooth: !isDay, ...sym },
+                    { name: '廠商預定（非契約）', data: data.vendor, smooth: false, ...sym },
+                    { name: '實際進度', data: data.actual, smooth: false, ...sym,
+                      markLine: data.lastDate ? { symbol: 'none', silent: true, label: { formatter: `資料截至 ${rocShort(data.lastDate)}`, color: '#4f46e5', fontSize: 10, position: 'insideEndTop' },
+                                                  lineStyle: { color: '#a5b4fc', type: 'dashed', width: 1 }, data: [{ xAxis: data.lastDate }] } : { data: [] } }
+                ]
+            };
+            if (scaleChanged || forceZoom) {
+                const z = sCurveDefaultZoom(data);
+                option.dataZoom = [z, z];
+            }
+            charts.progress.setOption(option);
+            sCurveRenderedScale = sCurveScale;
+            document.querySelectorAll('.scurve-scale').forEach(b => {
+                const on = b.dataset.scale === sCurveScale;
+                b.classList.toggle('bg-white', on); b.classList.toggle('text-indigo-600', on); b.classList.toggle('shadow-sm', on);
+                b.classList.toggle('text-slate-500', !on);
+                b.setAttribute('aria-pressed', on);
+            });
+            const note = document.getElementById('scurve-note');
+            const desc = { day: '每日', month: '每月月底', year: '每年年底' }[sCurveScale];
+            if (note) note.textContent = `完整期程・${desc}${data.lastDate ? '・實際進度資料截至 ' + rocShort(data.lastDate) : ''}・滾輪或雙指可縮放`;
+        }
+        window.setSCurveScale = function(scale) {
+            if (!SCURVE_SCALE_LABEL[scale]) return;
+            sCurveScale = scale;
+            try { localStorage.setItem('cier-scurve-scale', scale); } catch (e) {}
+            renderSCurve();
+        };
+        window.resetSCurveZoom = () => renderSCurve(true);
+        try { const s = localStorage.getItem('cier-scurve-scale'); if (SCURVE_SCALE_LABEL[s]) sCurveScale = s; } catch (e) {}
 
         // 動態取得本地當天的 YYYY-MM-DD 格式日期
         const today = new Date();
@@ -1783,16 +1906,8 @@
                 return null; 
             });
             
-            if (charts.progress) {
-                charts.progress.setOption({ 
-                    xAxis: { data: monthLabels },
-                    series: [
-                        { name: '契約預定', data: plannedProgress },
-                        { name: '廠商預定（非契約）', data: vendorMonthlySeries(dateStr) },
-                        { name: '實際進度', data: displayActualProgress }
-                    ] 
-                });
-            }
+            // S-Curve 一律呈現完整期程，不隨所選日期變化
+            renderSCurve();
 
             // 出工人力與機具統計 (基於覆寫數據，若無則預設為零)
             const xAxisData = [], laborData = [], equipData = [];
@@ -2656,23 +2771,26 @@
         function initCharts() {
             charts.progress = echarts.init(document.getElementById('progress-chart'));
             charts.progress.setOption({ 
-                title:{ 
-                    text:'工程進度累計管制圖 (S-Curve)', 
-                    textStyle: { color: '#0f172a', fontSize: 15, fontWeight: '800' } 
-                }, 
                 tooltip: { 
                     trigger: 'axis',
                     backgroundColor: 'rgba(15, 23, 42, 0.95)',
                     borderWidth: 0,
-                    textStyle: { color: '#f8fafc' }
+                    textStyle: { color: '#f8fafc' },
+                    formatter: (ps) => {
+                        if (!ps.length) return '';
+                        const head = rocShort(ymd(new Date(ps[0].value[0])));
+                        return `<div style="font-weight:700;margin-bottom:4px">${head}</div>` + ps.map(p => `${p.marker}${p.seriesName}　<b>${Number(p.value[1]).toFixed(2)}%</b>`).join('<br>');
+                    }
                 }, 
-                legend: { data: ['契約預定', '廠商預定（非契約）', '實際進度'], right: 10, top: 5 },
-                grid: { left: '3%', right: '4%', bottom: '3%', containLabel: true },
-                xAxis:{ 
-                    type:'category', 
-                    data: monthLabels,
-                    axisLabel: { color: '#64748b', fontSize: 10 }
-                }, 
+                legend: { data: ['契約預定', '廠商預定（非契約）', '實際進度'], left: 0, top: 0 },
+                grid: { left: '3%', right: '4%', top: 40, bottom: 48, containLabel: true },
+                dataZoom: [
+                    { type: 'inside', xAxisIndex: 0, filterMode: 'none', zoomOnMouseWheel: true, moveOnMouseMove: true },
+                    { type: 'slider', xAxisIndex: 0, filterMode: 'none', height: 18, bottom: 6, brushSelect: false,
+                      borderColor: '#e2e8f0', fillerColor: 'rgba(79,70,229,0.12)', handleStyle: { color: '#6366f1' },
+                      textStyle: { color: '#94a3b8', fontSize: 10 } }
+                ],
+                xAxis:{ type: 'time', axisLabel: { color: '#64748b', fontSize: 10, hideOverlap: true } }, 
                 yAxis:{ 
                     type: 'value', 
                     axisLabel: { formatter: '{value} %', color: '#64748b' } 
@@ -2684,7 +2802,7 @@
                         smooth: true, 
                         lineStyle: { color: '#cbd5e1', width: 2.5, type: 'dashed' }, 
                         itemStyle: { color: '#94a3b8' }, 
-                        data: plannedProgress
+                        data: []
                     },
                     {
                         name:'廠商預定（非契約）', 
@@ -4892,9 +5010,8 @@
             if (!charts.progress) return;
             const narrow = window.innerWidth < 640;
             charts.progress.setOption({
-                title: { textStyle: { fontSize: narrow ? 13 : 15 } },
-                legend: narrow ? { left: 0, right: 'auto', top: 26 } : { left: 'auto', right: 10, top: 5 },
-                grid: { top: narrow ? 64 : 50 }
+                legend: { left: 0, top: 0, itemGap: narrow ? 6 : 10, textStyle: { fontSize: narrow ? 10 : 12 } },
+                grid: { top: narrow ? 52 : 40 }
             });
         }
 
