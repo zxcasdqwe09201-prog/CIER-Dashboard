@@ -193,29 +193,45 @@
         </div>
 
         <div class="lg:col-span-8 space-y-6">
-            <!-- 進度差異 KPI -->
-            <div id="kpi-variance-card" class="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-5 flex flex-wrap items-center justify-between gap-4 transition-colors duration-300">
-                <div class="flex items-center gap-4">
-                    <div id="kpi-variance-icon" class="w-12 h-12 rounded-xl flex items-center justify-center text-2xl bg-slate-100 text-slate-500">–</div>
-                    <div>
-                        <p class="text-[11px] text-slate-400 font-bold tracking-wider">進度差異（實際 − 預定）</p>
-                        <p class="flex items-baseline gap-2 mt-0.5">
-                            <span id="kpi-variance-value" class="text-3xl font-extrabold text-slate-800 font-mono">0.00%</span>
-                            <span id="kpi-variance-label" class="text-sm font-bold px-2 py-0.5 rounded-lg bg-slate-100 text-slate-500">持平</span>
-                        </p>
+            <!-- 進度差異 KPI：對契約（正式判斷）／對廠商計畫（執行力） -->
+            <div id="kpi-variance-card" class="bg-white rounded-2xl shadow-sm border border-slate-200/80 p-5 transition-colors duration-300">
+                <div class="grid grid-cols-1 md:grid-cols-[1fr_1fr_auto] gap-4 md:gap-0 items-center">
+                    <div class="flex items-center gap-3 md:pr-5">
+                        <div id="kpi-variance-icon" class="w-11 h-11 rounded-xl flex items-center justify-center text-xl bg-slate-100 text-slate-500 shrink-0">–</div>
+                        <div class="min-w-0">
+                            <p class="text-[11px] text-slate-400 font-bold">進度差異・對契約<span class="font-medium">（實際 − 契約預定）</span></p>
+                            <p class="flex items-baseline flex-wrap gap-x-2 mt-0.5">
+                                <span id="kpi-variance-value" class="text-3xl font-extrabold text-slate-800 font-mono">0.00%</span>
+                                <span id="kpi-variance-label" class="text-sm font-bold px-2 py-0.5 rounded-lg bg-slate-100 text-slate-500">持平</span>
+                            </p>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-3 md:px-5 md:border-l border-slate-100">
+                        <div id="kpi-vendor-icon" class="w-11 h-11 rounded-xl flex items-center justify-center text-xl bg-slate-100 text-slate-400 shrink-0">–</div>
+                        <div class="min-w-0">
+                            <p class="text-[11px] text-slate-400 font-bold">對廠商計畫<span class="font-medium">（實際 − 廠商預定，非契約）</span></p>
+                            <p class="flex items-baseline flex-wrap gap-x-2 mt-0.5">
+                                <span id="kpi-vendor-value" class="text-2xl font-extrabold text-slate-400 font-mono">—</span>
+                                <span id="kpi-vendor-label" class="text-xs font-bold px-2 py-0.5 rounded-lg bg-slate-100 text-slate-400">未填廠商預定</span>
+                            </p>
+                        </div>
+                    </div>
+                    <div class="flex gap-5 md:pl-5 md:border-l border-slate-100 md:text-right">
+                        <div>
+                            <p class="text-[11px] text-slate-400 font-bold">契約預定</p>
+                            <p id="kpi-planned" class="text-lg font-bold text-slate-600 font-mono">0.00%</p>
+                        </div>
+                        <div>
+                            <p class="text-[11px] text-amber-600/80 font-bold">廠商預定</p>
+                            <p id="kpi-vendor-planned" class="text-lg font-bold text-amber-600 font-mono">—</p>
+                        </div>
+                        <div>
+                            <p class="text-[11px] text-slate-400 font-bold">實際進度</p>
+                            <p id="kpi-actual" class="text-lg font-bold text-indigo-600 font-mono">0.00%</p>
+                        </div>
                     </div>
                 </div>
-                <div class="flex gap-6 text-right">
-                    <div>
-                        <p class="text-[11px] text-slate-400 font-bold">預定進度</p>
-                        <p id="kpi-planned" class="text-lg font-bold text-slate-600 font-mono">0.00%</p>
-                    </div>
-                    <div>
-                        <p class="text-[11px] text-slate-400 font-bold">實際進度</p>
-                        <p id="kpi-actual" class="text-lg font-bold text-indigo-600 font-mono">0.00%</p>
-                    </div>
-                </div>
-                <p id="kpi-variance-note" class="w-full text-[11px] text-slate-400 -mt-2">依所選填報日當月的預定進度與當日實際進度計算</p>
+                <p id="kpi-variance-note" class="text-[11px] text-slate-400 mt-3">契約預定採所選填報日當月計畫值；廠商預定為廠商每日回報的自主預定進度（非契約），當日未填則沿用前一筆</p>
             </div>
 
             <!-- 進度 S-Curve -->
@@ -588,6 +604,29 @@
             const m = line.match(/(\d+(?:\.\d+)?)\s*(?:支|根|處|只|組)/);
             return sum + (m ? parseFloat(m[1]) : 0);
         }, 0);
+
+        // ---- 廠商自主預定進度（非契約）：每日填報欄位 vendorPlanned，與契約預定進度分開 ----
+        const hasNum = (v) => v !== undefined && v !== null && v !== '' && !isNaN(parseFloat(v));
+        // 截至某日的廠商預定（當日沒填就沿用前一筆）
+        function vendorPlannedAsOf(dateStr) {
+            let best = null;
+            for (const k in dailyOverrides) {
+                if (k <= dateStr && hasNum(dailyOverrides[k]?.vendorPlanned) && (!best || k > best)) best = k;
+            }
+            return best ? { value: parseFloat(dailyOverrides[best].vendorPlanned), date: best } : null;
+        }
+        // S-Curve 用：每月取該月（截至所選日期）最後一筆廠商預定
+        function vendorMonthlySeries(uptoDate) {
+            return monthLabels.map(label => {
+                const [ry, rm] = label.split('/').map(Number);
+                const prefix = `${ry + 1911}-${String(rm).padStart(2, '0')}-`;
+                let best = null;
+                for (const k in dailyOverrides) {
+                    if (k.startsWith(prefix) && k <= uptoDate && hasNum(dailyOverrides[k]?.vendorPlanned) && (!best || k > best)) best = k;
+                }
+                return best ? parseFloat(dailyOverrides[best].vendorPlanned) : null;
+            });
+        }
 
         // 動態取得本地當天的 YYYY-MM-DD 格式日期
         const today = new Date();
@@ -1725,9 +1764,9 @@
                 }
             }
             
-            document.getElementById('panel-planned-progress').innerText = `預定 ${pVal.toFixed(2)}%`;
+            document.getElementById('panel-planned-progress').innerText = `契約預定 ${pVal.toFixed(2)}%`;
             document.getElementById('panel-actual-progress').innerText = `實際 ${aVal.toFixed(2)}%`;
-            renderVarianceKpi(pVal, aVal, targetMonthIdx !== -1);
+            renderVarianceKpi(pVal, aVal, targetMonthIdx !== -1, vendorPlannedAsOf(dateStr));
 
             // 切換到不同日期時，月曆跟著跳到該月份（雲端同步重繪時保留使用者正在看的月份）
             if (dateStr !== lastCalendarDate) {
@@ -1748,7 +1787,8 @@
                 charts.progress.setOption({ 
                     xAxis: { data: monthLabels },
                     series: [
-                        { name: '預定進度', data: plannedProgress },
+                        { name: '契約預定', data: plannedProgress },
+                        { name: '廠商預定（非契約）', data: vendorMonthlySeries(dateStr) },
                         { name: '實際進度', data: displayActualProgress }
                     ] 
                 });
@@ -1909,39 +1949,45 @@
         };
 
         // --- 進度差異 KPI 卡片 ---
-        function renderVarianceKpi(pVal, aVal, inRange) {
+        function renderVarianceKpi(pVal, aVal, inRange, vendor) {
             const card = document.getElementById('kpi-variance-card');
             if (!card) return;
-            const diff = Math.round((aVal - pVal) * 100) / 100;
-            const valueEl = document.getElementById('kpi-variance-value');
-            const labelEl = document.getElementById('kpi-variance-label');
-            const iconEl = document.getElementById('kpi-variance-icon');
-            document.getElementById('kpi-planned').innerText = `${pVal.toFixed(2)}%`;
-            document.getElementById('kpi-actual').innerText = `${aVal.toFixed(2)}%`;
-
-            let tone, label, icon;
-            if (!inRange) {
-                tone = 'slate'; label = '不在預定進度表期間'; icon = '–';
-            } else if (diff > 0) {
-                tone = 'emerald'; label = '超前'; icon = '▲';
-            } else if (diff < 0) {
-                tone = 'rose'; label = '落後'; icon = '▼';
-            } else {
-                tone = 'slate'; label = '持平'; icon = '＝';
-            }
-            const toneClass = {
+            const TONES = {
                 emerald: ['bg-emerald-50', 'text-emerald-600', 'border-emerald-200'],
                 rose: ['bg-rose-50', 'text-rose-600', 'border-rose-200'],
                 slate: ['bg-slate-100', 'text-slate-500', 'border-slate-200/80']
-            }[tone];
+            };
+            const judge = (diff, valid, emptyLabel) => {
+                if (!valid) return { tone: 'slate', label: emptyLabel, icon: '–' };
+                if (diff > 0) return { tone: 'emerald', label: '超前', icon: '▲' };
+                if (diff < 0) return { tone: 'rose', label: '落後', icon: '▼' };
+                return { tone: 'slate', label: '持平', icon: '＝' };
+            };
+            const paint = (prefix, diff, j, big) => {
+                const t = TONES[j.tone];
+                const v = document.getElementById(`${prefix}-value`);
+                v.innerText = diff === null ? '—' : `${diff > 0 ? '+' : ''}${diff.toFixed(2)}%`;
+                v.className = `${big ? 'text-3xl' : 'text-2xl'} font-extrabold font-mono ${diff === null ? 'text-slate-400' : j.tone === 'slate' ? 'text-slate-800' : t[1]}`;
+                const l = document.getElementById(`${prefix}-label`);
+                l.innerText = j.label;
+                l.className = `${big ? 'text-sm' : 'text-xs'} font-bold px-2 py-0.5 rounded-lg ${t[0]} ${t[1]}`;
+                const ic = document.getElementById(prefix === 'kpi-variance' ? 'kpi-variance-icon' : 'kpi-vendor-icon');
+                ic.innerText = j.icon;
+                ic.className = `w-11 h-11 rounded-xl flex items-center justify-center text-xl shrink-0 ${t[0]} ${t[1]}`;
+                return t;
+            };
 
-            valueEl.innerText = `${diff > 0 ? '+' : ''}${diff.toFixed(2)}%`;
-            valueEl.className = `text-3xl font-extrabold font-mono ${tone === 'slate' ? 'text-slate-800' : toneClass[1]}`;
-            labelEl.innerText = label;
-            labelEl.className = `text-sm font-bold px-2 py-0.5 rounded-lg ${toneClass[0]} ${toneClass[1]}`;
-            iconEl.innerText = icon;
-            iconEl.className = `w-12 h-12 rounded-xl flex items-center justify-center text-2xl ${toneClass[0]} ${toneClass[1]}`;
-            card.className = `bg-white rounded-2xl shadow-sm border ${toneClass[2]} p-5 flex flex-wrap items-center justify-between gap-4 transition-colors duration-300`;
+            const diffC = Math.round((aVal - pVal) * 100) / 100;
+            const tC = paint('kpi-variance', inRange ? diffC : null, judge(diffC, inRange, '不在預定進度表期間'), true);
+            const diffV = vendor ? Math.round((aVal - vendor.value) * 100) / 100 : null;
+            paint('kpi-vendor', diffV, judge(diffV, !!vendor, '未填廠商預定'), false);
+
+            document.getElementById('kpi-planned').innerText = `${pVal.toFixed(2)}%`;
+            document.getElementById('kpi-actual').innerText = `${aVal.toFixed(2)}%`;
+            const vp = document.getElementById('kpi-vendor-planned');
+            vp.innerText = vendor ? `${vendor.value.toFixed(2)}%` : '—';
+            vp.title = vendor ? `廠商回報日期：${window.westernToMinguo(vendor.date)}` : '';
+            card.className = `bg-white rounded-2xl shadow-sm border ${tC[2]} p-5 transition-colors duration-300`;
         }
 
         // --- 日誌月曆 ---
@@ -2058,6 +2104,106 @@
             container.innerHTML = html;
         };
 
+        // =====================================================================
+        // 貼上廠商 LINE 回報自動填表
+        // 支援格式（範例）：115年12月1日（星期二）／天氣狀況：晴/晴／預定進度：19.52%／實際進度：20.77%
+        //   ■■ 本日現場施工人力：…／■機具：…／■今日施工作業項目：1.… 2.…／■ 履約資訊：…（略過）
+        // 回報中的「預定進度」是廠商自主預定（非契約），填入「廠商預定」欄
+        // =====================================================================
+        let pendingPastedReport = null;
+
+        function parseVendorReport(text) {
+            const r = {};
+            const t = String(text || '').replace(/\r/g, '');
+            const dm = t.match(/(\d{2,4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日/);
+            if (dm) {
+                let y = parseInt(dm[1], 10);
+                if (y < 1911) y += 1911;
+                r.date = `${y}-${String(dm[2]).padStart(2, '0')}-${String(dm[3]).padStart(2, '0')}`;
+            }
+            const mapW = (w) => {
+                w = (w || '').trim();
+                if (!w) return null;
+                if (w.includes('雨')) return '雨';
+                if (w.includes('陰')) return '陰';
+                if (w.includes('多雲') || w.includes('雲')) return '多雲';
+                if (w.includes('晴')) return '晴';
+                return null;
+            };
+            const wm = t.match(/天氣[^：:\n]*[：:]\s*([^\n]+)/);
+            if (wm) {
+                const parts = wm[1].split(/[\/／、,，]/);
+                r.weatherM = mapW(parts[0]);
+                r.weatherA = mapW(parts[1] || parts[0]);
+            }
+            const num = (re) => { const m = t.match(re); return m ? parseFloat(m[1]) : null; };
+            r.vendorPlanned = num(/預定進度\s*[：:]\s*(-?\d+(?:\.\d+)?)/);
+            r.actual = num(/實際進度\s*[：:]\s*(-?\d+(?:\.\d+)?)/);
+
+            // 依段落標題分段
+            const sections = { labor: [], equip: [], const: [] };
+            let cur = null;
+            t.split('\n').forEach(raw => {
+                const line = raw.trim();
+                if (!line || /^[-─—=_－~～\s]+$/.test(line)) return;
+                // 段落標題：以 ■ 等符號開頭、以冒號結尾，或整行就是段落名稱（例如單獨一行「機具」）
+                const isHeader = /^[■□◆●▲★◎#＃]/.test(line) || /[：:]\s*$/.test(line)
+                    || /^(本日|今日)?(現場)?(施工)?(出工)?(人力|人員|機具|機械|設備|施工作業項目|作業項目|施工項目|工項)$/.test(line);
+                if (isHeader) {
+                    const h = line.replace(/^[■□◆●▲★◎#＃\s]+/, '');
+                    if (/人力|出工|人員/.test(h)) cur = 'labor';
+                    else if (/機具|機械|設備/.test(h)) cur = 'equip';
+                    else if (/施工|作業|項目|工項/.test(h) && !/進度/.test(h)) cur = 'const';
+                    else cur = null;
+                    return;
+                }
+                if (!cur) return;
+                sections[cur].push(cur === 'const' ? line.replace(/^\d+\s*[.、．)）]\s*/, '') : line);
+            });
+            r.labor = sections.labor; r.equip = sections.equip; r.const = sections.const;
+            return r;
+        }
+
+        function fillDailyFormFromReport(r) {
+            const box = document.getElementById('paste-box');
+            if (box) box.open = true;
+            const done = [];
+            const flash = (el) => { if (!el) return; el.classList.add('ring-2', 'ring-emerald-400'); setTimeout(() => el.classList.remove('ring-2', 'ring-emerald-400'), 2500); };
+            const setSel = (id, v) => { const el = document.getElementById(id); if (el && v) { el.value = v; flash(el); return true; } return false; };
+            if (setSel('daily-weather-m', r.weatherM) | setSel('daily-weather-a', r.weatherA)) done.push(`天氣 ${r.weatherM || ''}/${r.weatherA || ''}`);
+            const setNum = (id, v, label) => { const el = document.getElementById(id); if (el && v !== null && v !== undefined) { el.value = v.toFixed(2); flash(el); done.push(`${label} ${v.toFixed(2)}%`); } };
+            setNum('daily-vendor-input', r.vendorPlanned, '廠商預定');
+            setNum('daily-actual-input', r.actual, '實際進度');
+            const setText = (id, lines, label) => { const el = document.getElementById(id); if (el && lines.length) { el.value = lines.join('\n'); flash(el); done.push(`${label} ${lines.length} 項`); } };
+            setText('daily-labor', r.labor, '人力');
+            setText('daily-equip', r.equip, '機具');
+            setText('daily-const', r.const, '施工項目');
+            const out = document.getElementById('paste-result');
+            if (out) {
+                out.className = `text-[11px] leading-relaxed ${done.length ? 'text-emerald-700' : 'text-rose-600'}`;
+                out.innerText = done.length
+                    ? `已填入 ${window.westernToMinguo(currentSelectedDate)}：${done.join('、')}。請確認內容後按「儲存提交」。`
+                    : '看不出回報格式，請確認貼上的是廠商每日回報全文。';
+            }
+        }
+
+        window.applyPastedReport = async function() {
+            const ta = document.getElementById('paste-report');
+            if (!ta || !ta.value.trim()) return;
+            const r = parseVendorReport(ta.value);
+            if (r.date && r.date !== currentSelectedDate) {
+                const ok = await fmConfirm('切換到回報日期？',
+                    `這份回報的日期是 ${window.westernToMinguo(r.date)}，目前開啟的是 ${window.westernToMinguo(currentSelectedDate)}。選「切換日期」會改為填報回報當天；選「取消」則填入目前日期。`,
+                    '切換日期', false);
+                if (ok) {
+                    pendingPastedReport = r;
+                    window.switchDailyReportDate(r.date);
+                    return;
+                }
+            }
+            fillDailyFormFromReport(r);
+        };
+
         window.switchDailyReportDate = function(newDateStr) {
             if (!newDateStr) return;
             window.changeDate(newDateStr, true);
@@ -2167,8 +2313,23 @@
                 let actualVal = (dailyOverrides[currentSelectedDate] && dailyOverrides[currentSelectedDate].actualProgress !== undefined)
                     ? dailyOverrides[currentSelectedDate].actualProgress
                     : (baseActualProgress[targetMonthIdx] || 0);
+                const vendorVal = hasNum(curOv.vendorPlanned) ? parseFloat(curOv.vendorPlanned).toFixed(2) : '';
 
                 body.innerHTML = `
+                    <details id="paste-box" class="mb-4 rounded-xl border border-indigo-200 bg-indigo-50/50 group">
+                        <summary class="cursor-pointer select-none px-3 py-2.5 text-xs font-bold text-indigo-700 flex items-center gap-2">
+                            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"></path></svg>
+                            貼上廠商 LINE 回報，自動填入下方欄位
+                            <svg class="w-3.5 h-3.5 ml-auto transition-transform group-open:rotate-180" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M19 9l-7 7-7-7"></path></svg>
+                        </summary>
+                        <div class="px-3 pb-3">
+                            <textarea id="paste-report" rows="6" placeholder="把廠商每日回報的整段文字貼在這裡，系統會自動拆出日期、天氣、廠商預定、實際進度、人力、機具、施工項目" class="w-full border border-indigo-200 rounded-xl p-2.5 text-xs bg-white focus:ring-2 focus:ring-indigo-500 resize-y" onpaste="setTimeout(() => window.applyPastedReport(), 0)"></textarea>
+                            <div class="flex items-start justify-between gap-3 mt-2">
+                                <p id="paste-result" class="text-[11px] text-slate-500 leading-relaxed">貼上後會自動解析，也可以按右邊按鈕。</p>
+                                <button type="button" onclick="window.applyPastedReport()" class="shrink-0 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-3 py-2 rounded-lg">解析並填入</button>
+                            </div>
+                        </div>
+                    </details>
                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
                         <div>
                             <label class="block text-xs font-bold text-slate-500 mb-1">日期</label>
@@ -2186,14 +2347,21 @@
                             </div>
                         </div>
                     </div>
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
-                        <div><label class="block text-xs font-bold text-slate-500 mb-1">當月預定進度 (%)</label><input type="number" step="0.01" class="w-full border border-slate-200 rounded-xl p-2 bg-slate-100 text-slate-400 cursor-not-allowed focus:outline-none text-xs font-mono" value="${(plannedProgress[targetMonthIdx] || 0).toFixed(2)}" readonly></div>
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-3">
+                        <div><label class="block text-xs font-bold text-slate-500 mb-1">契約當月預定 (%)</label><input type="number" step="0.01" class="w-full border border-slate-200 rounded-xl p-2 bg-slate-100 text-slate-400 cursor-not-allowed focus:outline-none text-xs font-mono" value="${(plannedProgress[targetMonthIdx] || 0).toFixed(2)}" readonly></div>
+                        <div><label for="daily-vendor-input" class="block text-xs font-bold text-amber-600 mb-1">廠商預定 (%)<span class="font-medium text-slate-400">・非契約</span></label><input type="number" id="daily-vendor-input" step="0.01" placeholder="廠商未提供可留空" class="w-full border border-amber-200 rounded-xl p-2 focus:ring-2 focus:ring-amber-400 text-xs font-mono bg-white" value="${vendorVal}" onfocus="window.selectOnFocus(this)"></div>
                         <div><label class="block text-xs font-bold text-slate-500 mb-1">每日實際進度 (%)</label><input type="number" id="daily-actual-input" step="0.01" class="w-full border border-slate-200 rounded-xl p-2 focus:ring-2 focus:ring-indigo-500 text-xs font-mono bg-white" value="${parseFloat(actualVal).toFixed(2)}" onfocus="window.selectOnFocus(this)"></div>
                     </div>
                     <div class="mb-3"><label class="block text-xs font-bold text-slate-500 mb-1">本日施作人力名冊 (請換行輸入)</label><textarea id="daily-labor" placeholder="每行一項，例如：&#10;工務所：9人&#10;鋼筋工：12人" class="w-full border border-slate-200 rounded-xl p-2.5 focus:ring-2 focus:ring-indigo-500 h-24 text-xs resize-none bg-white">${laborText}</textarea></div>
                     <div class="mb-3"><label class="block text-xs font-bold text-slate-500 mb-1">現場機具動態</label><textarea id="daily-equip" placeholder="每行一項，例如：&#10;PC120挖土機 3台&#10;吊車 1部" class="w-full border border-slate-200 rounded-xl p-2.5 focus:ring-2 focus:ring-indigo-500 h-16 text-xs resize-none bg-white">${equipText}</textarea></div>
                     <div class="mb-2"><label class="block text-xs font-bold text-slate-500 mb-1">今日施工作業細目</label><textarea id="daily-const" placeholder="每行一項；寫上數量可自動累計圖表，例如：&#10;中間柱吊裝 12支&#10;安全支撐架設 8支" class="w-full border border-slate-200 rounded-xl p-2.5 focus:ring-2 focus:ring-indigo-500 h-24 text-xs resize-none bg-white">${constText}</textarea></div>
                 `;
+
+                if (pendingPastedReport) {
+                    const parsed = pendingPastedReport;
+                    pendingPastedReport = null;
+                    setTimeout(() => fillDailyFormFromReport(parsed), 0);
+                }
 
             } else if (type === 'project_info') {
                 document.getElementById('modal-title').innerText = '編輯工程合約基本資訊與備份';
@@ -2365,6 +2533,12 @@
                         dailyOverrides[currentSelectedDate].equip = document.getElementById('daily-equip').value;
                         dailyOverrides[currentSelectedDate].const = document.getElementById('daily-const').value;
                         dailyOverrides[currentSelectedDate].actualProgress = parsedVal;
+                        const vendorInput = document.getElementById('daily-vendor-input');
+                        if (vendorInput) {
+                            const vRaw = vendorInput.value.trim();
+                            // 留空存 null（雲端合併寫入時會清掉舊值）
+                            dailyOverrides[currentSelectedDate].vendorPlanned = vRaw === '' || isNaN(parseFloat(vRaw)) ? null : parseFloat(vRaw);
+                        }
                         
                         successMsg = '本日工程報告與每日實際進度填報完成！';
                         
@@ -2489,7 +2663,7 @@
                     borderWidth: 0,
                     textStyle: { color: '#f8fafc' }
                 }, 
-                legend: { data: ['預定進度', '實際進度'], right: 10, top: 5 },
+                legend: { data: ['契約預定', '廠商預定（非契約）', '實際進度'], right: 10, top: 5 },
                 grid: { left: '3%', right: '4%', bottom: '3%', containLabel: true },
                 xAxis:{ 
                     type:'category', 
@@ -2502,12 +2676,22 @@
                 }, 
                 series:[
                     {
-                        name:'預定進度', 
+                        name:'契約預定', 
                         type:'line', 
                         smooth: true, 
                         lineStyle: { color: '#cbd5e1', width: 2.5, type: 'dashed' }, 
                         itemStyle: { color: '#94a3b8' }, 
                         data: plannedProgress
+                    },
+                    {
+                        name:'廠商預定（非契約）', 
+                        type:'line', 
+                        smooth: true, 
+                        connectNulls: true,
+                        symbol: 'diamond', symbolSize: 7,
+                        lineStyle: { color: '#f59e0b', width: 2.5, type: [6, 4] }, 
+                        itemStyle: { color: '#f59e0b' }, 
+                        data: []
                     },
                     {
                         name:'實際進度', 
@@ -4569,6 +4753,10 @@
             const prevKeys = Object.keys(dailyOverrides).filter(k => k < `${y}-${mStr}-01` && dailyOverrides[k]?.actualProgress !== undefined && dailyOverrides[k]?.actualProgress !== '').sort();
             if (prevKeys.length) prevActual = parseFloat(dailyOverrides[prevKeys[prevKeys.length - 1]].actualProgress) || 0;
 
+            // 廠商預定：上個月最後一筆作為沿用基準
+            const vPrev0 = vendorPlannedAsOf(`${y}-${mStr}-00`);
+            let prevVendor = vPrev0 ? vPrev0.value : null;
+
             const rows = [];
             for (let d = 1; d <= days; d++) {
                 const key = `${y}-${mStr}-${String(d).padStart(2, '0')}`;
@@ -4580,13 +4768,19 @@
                 let actual = own ? parseFloat(ov.actualProgress) : prevActual;
                 const delta = (actual !== null && prevActual !== null && !future) ? Math.round((actual - prevActual) * 100) / 100 : null;
                 const diff = (actual !== null && planned !== null && !future) ? Math.round((actual - planned) * 100) / 100 : null;
+                const vOwn = !!ov && hasNum(ov.vendorPlanned);
+                const vendor = future ? null : (vOwn ? parseFloat(ov.vendorPlanned) : prevVendor);
+                const vendorDiff = (actual !== null && vendor !== null && !future) ? Math.round((actual - vendor) * 100) / 100 : null;
+                const vendorDown = vOwn && prevVendor !== null && parseFloat(ov.vendorPlanned) < prevVendor;
                 rows.push({
                     key, d, dow: parseLocalDate(key).getDay(), weather: ov?.weather || '',
                     future, beforeStart, hasLog, own, actual: future ? null : actual, planned, diff, delta,
                     missing: !future && !beforeStart && !hasLog,
-                    regress: delta !== null && delta < 0
+                    regress: delta !== null && delta < 0,
+                    vendor, vOwn, vendorDiff, vendorDown
                 });
                 if (actual !== null && !future) prevActual = actual;
+                if (vOwn) prevVendor = parseFloat(ov.vendorPlanned);
             }
             return { rows, planned };
         }
@@ -4605,6 +4799,8 @@
             const behind = past.filter(r => r.diff !== null && r.diff < 0).length;
             const missing = rows.filter(r => r.missing).length;
             const regress = rows.filter(r => r.regress).length;
+            const vendorDown = rows.filter(r => r.vendorDown).length;
+            const hasVendor = rows.some(r => r.vendor !== null);
             const firstA = past.find(r => r.actual !== null);
             const lastA = [...past].reverse().find(r => r.actual !== null);
             const gain = rows.reduce((s, r) => s + (r.delta && r.delta > 0 ? r.delta : 0), 0) - rows.reduce((s, r) => s + (r.delta && r.delta < 0 ? -r.delta : 0), 0);
@@ -4628,7 +4824,9 @@
                         ${chip('落後', behind + ' 天', behind ? 'bg-rose-50 text-rose-600' : 'bg-slate-100 text-slate-500')}
                         ${chip('未填', missing + ' 天', missing ? 'bg-rose-50 text-rose-600' : 'bg-slate-100 text-slate-500')}
                         ${chip('倒退', regress + ' 天', regress ? 'bg-amber-50 text-amber-700' : 'bg-slate-100 text-slate-500')}
-                        ${lastA ? chip('月底差異', fmt(lastA.diff, true), lastA.diff < 0 ? 'bg-rose-50 text-rose-600' : 'bg-emerald-50 text-emerald-700') : ''}
+                        ${hasVendor ? chip('廠商預定下修', vendorDown + ' 天', vendorDown ? 'bg-orange-100 text-orange-700' : 'bg-slate-100 text-slate-500') : ''}
+                        ${lastA ? chip('月底對契約', fmt(lastA.diff, true), lastA.diff < 0 ? 'bg-rose-50 text-rose-600' : 'bg-emerald-50 text-emerald-700') : ''}
+                        ${lastA && lastA.vendorDiff !== null ? chip('月底對廠商', fmt(lastA.vendorDiff, true), lastA.vendorDiff < 0 ? 'bg-rose-50 text-rose-600' : 'bg-emerald-50 text-emerald-700') : ''}
                     </div>
                 </div>`;
 
@@ -4641,6 +4839,7 @@
                 const tags = [
                     r.missing ? '<span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-100 text-rose-600">未填</span>' : '',
                     r.regress ? '<span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-700">倒退</span>' : '',
+                    r.vendorDown ? '<span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-orange-100 text-orange-700">預定下修</span>' : '',
                     (!r.future && !r.beforeStart && !r.own && r.actual !== null) ? '<span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-400">沿用</span>' : ''
                 ].join('');
                 const diffCell = r.diff === null ? '—' : fmt(r.diff, true);
@@ -4652,8 +4851,10 @@
                     </td>
                     <td class="px-2 py-2 text-center whitespace-nowrap">${r.weather ? `<span title="${escapeHtml(r.weather)}">${weatherIcon(r.weather)}</span>` : ''}</td>
                     <td class="px-3 py-2 text-right font-mono whitespace-nowrap">${r.future || r.planned === null ? '—' : r.planned.toFixed(2) + '%'}</td>
+                    <td class="px-3 py-2 text-right font-mono whitespace-nowrap ${r.vOwn ? 'text-amber-700 font-semibold' : 'text-slate-400'}">${r.vendor === null ? '—' : r.vendor.toFixed(2) + '%'}</td>
                     <td class="px-3 py-2 text-right font-mono whitespace-nowrap ${r.own ? 'text-slate-800 font-semibold' : 'text-slate-400'}">${r.actual === null ? '—' : r.actual.toFixed(2) + '%'}</td>
                     <td class="px-3 py-2 text-right font-mono whitespace-nowrap ${diffTone}">${diffCell}</td>
+                    <td class="px-3 py-2 text-right font-mono whitespace-nowrap ${r.vendorDiff === null ? '' : r.vendorDiff < 0 ? 'bg-rose-50 text-rose-600 font-bold' : r.vendorDiff > 0 ? 'text-emerald-600 font-bold' : ''}">${r.vendorDiff === null ? '—' : fmt(r.vendorDiff, true)}</td>
                     <td class="px-3 py-2 text-right font-mono whitespace-nowrap ${deltaTone}">${r.delta === null ? '—' : fmt(r.delta, true)}</td>
                     <td class="px-3 py-2"><div class="flex gap-1 flex-wrap">${tags}</div></td>
                 </tr>`;
@@ -4662,14 +4863,16 @@
             card.innerHTML = head + `
                 <div id="review-body" class="border-t border-slate-100">
                     <div class="overflow-auto max-h-[28rem]">
-                        <table class="w-full min-w-[36rem] text-sm">
+                        <table class="w-full min-w-[46rem] text-sm">
                             <thead class="sticky top-0 bg-white z-[1] shadow-[0_1px_0_#e2e8f0]">
                                 <tr class="text-[11px] text-slate-400 font-bold whitespace-nowrap">
                                     <th class="px-3 py-2 text-left">日期</th>
                                     <th class="px-2 py-2 text-center">天氣</th>
-                                    <th class="px-3 py-2 text-right">預定進度</th>
+                                    <th class="px-3 py-2 text-right">契約預定</th>
+                                    <th class="px-3 py-2 text-right text-amber-600/80">廠商預定</th>
                                     <th class="px-3 py-2 text-right">實際進度</th>
-                                    <th class="px-3 py-2 text-right">差異</th>
+                                    <th class="px-3 py-2 text-right">對契約</th>
+                                    <th class="px-3 py-2 text-right">對廠商</th>
                                     <th class="px-3 py-2 text-right">當日增加</th>
                                     <th class="px-3 py-2 text-left">標示</th>
                                 </tr>
@@ -4677,7 +4880,7 @@
                             <tbody>${body}</tbody>
                         </table>
                     </div>
-                    <p class="px-5 py-3 text-[11px] text-slate-400 border-t border-slate-100">預定進度採當月計畫值（與上方進度差異相同）；當日未填實際進度時沿用前一筆（灰字「沿用」）。差異為負標紅底，實際進度比前一天低標「倒退」，開工後至今天沒有任何填報標「未填」。點日期可切換戰情到該日。</p>
+                    <p class="px-5 py-3 text-[11px] text-slate-400 border-t border-slate-100">契約預定採當月計畫值（與上方進度差異相同）；廠商預定為廠商回報的自主預定（非契約）。實際進度與廠商預定當日未填時沿用前一筆（灰字）。差異為負標紅底；實際進度比前一天低標「倒退」；廠商預定比前一筆低標「預定下修」；開工後至今天沒有任何填報標「未填」。點日期可切換戰情到該日。</p>
                 </div>`;
         }
 
