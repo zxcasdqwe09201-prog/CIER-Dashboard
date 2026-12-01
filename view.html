@@ -677,6 +677,27 @@
         // 每週以週日為一週的結束
         const weekEndOf = (s) => { const d = new Date(s + 'T00:00'); d.setDate(d.getDate() + (7 - d.getDay()) % 7); return ymd(d); };
 
+        // 某一天的進度：當天有填用當天值；沒填則沿用前一筆（標「沿用」），超過最新資料日則不顯示
+        function sCurveDayTooltip(day) {
+            const dot = (c) => `<span style="display:inline-block;margin-right:6px;border-radius:10px;width:9px;height:9px;background:${c}"></span>`;
+            const pick = (field) => {
+                const keys = Object.keys(dailyOverrides).filter(k => k <= todayStr && hasNum(dailyOverrides[k]?.[field])).sort();
+                if (!keys.length || day < keys[0] || day > keys[keys.length - 1]) return null;
+                let best = null; for (const k of keys) { if (k <= day) best = k; else break; }
+                return best ? { v: parseFloat(dailyOverrides[best][field]), carried: best !== day } : null;
+            };
+            const fmt = (x) => x ? `<b>${x.v.toFixed(2)}%</b>${x.carried ? '<span style="color:#94a3b8;font-size:11px">（沿用前一筆）</span>' : ''}` : '<span style="color:#94a3b8">—</span>';
+            const [y, m, d] = day.split('-').map(Number);
+            const dow = '日一二三四五六'[new Date(y, m - 1, d).getDay()];
+            const pv = plannedAsOf(day);
+            const rows = [
+                `${dot('#94a3b8')}契約預定　<b>${pv === null ? '—' : pv.toFixed(2) + '%'}</b>`,
+                `${dot('#f59e0b')}廠商預定（非契約）　${fmt(pick('vendorPlanned'))}`,
+                `${dot('#4f46e5')}實際進度　${fmt(pick('actualProgress'))}`
+            ];
+            return `<div style="font-weight:700;margin-bottom:4px">${rocShort(day)}（${dow}）</div>` + rows.join('<br>');
+        }
+
         function sCurveRange() {
             const monthEnds = monthLabels.map(l => { const [ry, rm] = l.split('/').map(Number); return ymd(new Date(ry + 1911, rm, 0)); });
             const first = planStructure[0];
@@ -691,20 +712,14 @@
             const firstDate = actualKeys[0] || null;
             const { monthEnds, planStart, planEnd } = sCurveRange();
             const val = (k, f) => parseFloat(dailyOverrides[k][f]);
-            // 依分組鍵取每組最後一筆（點畫在該筆的實際日期上）
-            const lastPerGroup = (ks, f, groupOf) => { const m = new Map(); ks.forEach(k => m.set(groupOf(k), k)); return [...m.values()].map(k => [k, val(k, f)]); };
 
             let planned, actual, vendor;
             if (level === 'day') {
-                actual = actualKeys.map(k => [k, val(k, 'actualProgress')]);
-                vendor = vendorKeys.map(k => [k, val(k, 'vendorPlanned')]);
                 planned = [];
                 for (let d = new Date(planStart + 'T00:00'), e = new Date(planEnd + 'T00:00'); d <= e; d.setDate(d.getDate() + 1)) {
                     const s = ymd(d); planned.push([s, plannedAsOf(s)]);
                 }
             } else if (level === 'week') {
-                actual = lastPerGroup(actualKeys, 'actualProgress', weekEndOf);
-                vendor = lastPerGroup(vendorKeys, 'vendorPlanned', weekEndOf);
                 planned = [[planStart, 0]];
                 for (let d = new Date(weekEndOf(planStart) + 'T00:00'), e = new Date(planEnd + 'T00:00'); d <= e; d.setDate(d.getDate() + 7)) {
                     const s = ymd(d); planned.push([s, plannedAsOf(s)]);
@@ -712,9 +727,10 @@
                 if (planned[planned.length - 1][0] !== planEnd) planned.push([planEnd, plannedAsOf(planEnd)]);
             } else {
                 planned = [[planStart, 0], ...monthEnds.map((d, i) => [d, plannedProgress[i]])];
-                actual = lastPerGroup(actualKeys, 'actualProgress', k => k.slice(0, 7));
-                vendor = lastPerGroup(vendorKeys, 'vendorPlanned', k => k.slice(0, 7));
             }
+            // 實際進度與廠商預定在各縮放層級都畫每日資料（不彙總），契約預定則依層級畫月底／週日／每日節點
+            actual = actualKeys.map(k => [k, val(k, 'actualProgress')]);
+            vendor = vendorKeys.map(k => [k, val(k, 'vendorPlanned')]);
             // 落後區域：在有實際進度的期間，取契約預定線與實際進度線（兩者皆為折線）的差距
             const lag = [];
             if (actual.length > 1) {
@@ -771,15 +787,15 @@
             const data = sCurveData(level);
             const visDays = zoom ? (zoom.endValue - zoom.startValue) / DAY_MS : sCurveVisibleDays();
             const dense = level === 'day' ? (visDays ?? 30) <= 45 : true;
-            const sym = { showSymbol: level !== 'day' || dense, symbolSize: level === 'day' ? 4 : 6 };
+            const daily = { showSymbol: level === 'day' && dense, symbolSize: 4 };
             const option = {
                 xAxis: { type: 'time', min: data.planStart, max: data.planEnd,
                          minInterval: level === 'day' ? DAY_MS : level === 'week' ? 7 * DAY_MS : 28 * DAY_MS,
                          axisLabel: { formatter: sCurveAxisLabel, color: '#64748b', fontSize: 10, hideOverlap: true } },
                 series: [
-                    { name: '契約預定', data: data.planned, smooth: false, ...sym, showSymbol: level !== 'day' && sym.showSymbol },
-                    { name: '廠商預定（非契約）', data: data.vendor, smooth: false, ...sym },
-                    { name: '實際進度', data: data.actual, smooth: false, ...sym },
+                    { name: '契約預定', data: data.planned, smooth: false, showSymbol: level !== 'day', symbolSize: 6 },
+                    { name: '廠商預定（非契約）', data: data.vendor, smooth: false, ...daily },
+                    { name: '實際進度', data: data.actual, smooth: false, ...daily },
                     { name: '_lagBase', data: data.lag.map(p => [p.d, p.lo]) },
                     { name: '_lagGap', data: data.lag.map(p => [p.d, p.gap]) }
                 ]
@@ -796,8 +812,8 @@
                 b.setAttribute('aria-pressed', on);
             });
             const note = document.getElementById('scurve-note');
-            const desc = { year: '每月一點', month: '每月一點', week: '每週一點（週日）', day: '每日一點' }[level];
-            if (note) note.textContent = `完整期程・目前${desc}${data.lastDate ? '・實際進度資料截至 ' + rocShort(data.lastDate) : ''}・滾輪、雙指或下方拉桿可縮放到月、週、日`;
+            const desc = { year: '契約預定標示月底節點', month: '契約預定標示月底節點', week: '契約預定標示每週（週日）節點', day: '每日' }[level];
+            if (note) note.textContent = `完整期程・實際與廠商預定為每日資料・${desc}${data.lastDate ? '・實際進度資料截至 ' + rocShort(data.lastDate) : ''}・滾輪、雙指或下方拉桿可縮放到月、週、日`;
         }
 
         // 使用者自由縮放時，依可視範圍自動切換資料密度
@@ -2846,23 +2862,11 @@
                     backgroundColor: 'rgba(15, 23, 42, 0.95)',
                     borderWidth: 0,
                     textStyle: { color: '#f8fafc' },
+                    // 不論目前在哪個縮放層級，提示框一律顯示游標所在「那一天」的進度
                     formatter: (ps) => {
-                        ps = ps.filter(p => !p.seriesName.startsWith('_'));
                         if (!ps.length) return '';
-                        const ref = (ps.find(p => p.seriesName === '契約預定') || ps[0]).value[0];
-                        const day = ymd(new Date(ref));
-                        const rows = ps.map(p => `${p.marker}${p.seriesName}　<b>${Number(p.value[1]).toFixed(2)}%</b>`);
-                        // 該日沒有契約預定節點（例如月中的填報日）時，補上按天數推算的契約預定
-                        if (!ps.some(p => p.seriesName === '契約預定')) {
-                            const pv = plannedAsOf(day);
-                            if (pv !== null) rows.unshift(`<span style="display:inline-block;margin-right:4px;border-radius:10px;width:10px;height:10px;background:#94a3b8"></span>契約預定　<b>${pv.toFixed(2)}%</b>`);
-                        }
-                        // 標題依目前資料密度顯示：每月→「115年8月」、每週→「11/16–11/22 該週」、每日→日期
-                        const [wy, wm, wd] = day.split('-').map(Number);
-                        let head = rocShort(day);
-                        if (sCurveLevel === 'year' || sCurveLevel === 'month') head = `${wy - 1911}年${wm}月`;
-                        else if (sCurveLevel === 'week') { const st = new Date(wy, wm - 1, wd - 6); head = `${rocShort(ymd(st))}–${wm}/${wd} 該週`; }
-                        return `<div style="font-weight:700;margin-bottom:4px">${head}</div>` + rows.join('<br>');
+                        const day = ymd(new Date((ps[0].axisValue ?? ps[0].value[0]) + DAY_MS / 2));
+                        return sCurveDayTooltip(day);
                     }
                 }, 
                 legend: { data: ['契約預定', '廠商預定（非契約）', '實際進度'], left: 0, top: 0 },
