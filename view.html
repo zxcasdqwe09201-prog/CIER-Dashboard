@@ -4531,7 +4531,7 @@
 
         let projectEvents = [];
         let eventsColRef = null;
-        const evtState = { scope: 'all', category: '', showGroups: EVT_PAGE, editing: null, newFiles: [], removed: [], saving: false };
+        const evtState = { scope: 'all', category: '', showGroups: EVT_PAGE, openMonths: null, month: null, editing: null, newFiles: [], removed: [], saving: false };
 
         const evtColor = (cat) => (EVT_CATEGORIES.find(c => c.key === cat) || EVT_CATEGORIES[EVT_CATEGORIES.length - 1]).color;
         const eventsOn = (dateStr) => projectEvents.filter(e => e.date === dateStr);
@@ -4541,7 +4541,7 @@
             return projectEvents.filter(e => {
                 if (evtState.category && e.category !== evtState.category) return false;
                 if (evtState.scope === 'date') return e.date === sel;
-                if (evtState.scope === 'month') return e.date.slice(0, 7) === sel.slice(0, 7);
+                if (evtState.scope === 'month') return e.date.slice(0, 7) === (evtState.month || sel.slice(0, 7));
                 return true;
             }).sort((a, b) => (b.date.localeCompare(a.date)) || ((b.createdAt || '').localeCompare(a.createdAt || '')));
         }
@@ -4560,7 +4560,19 @@
                 if (!g || g.date !== e.date) { g = { date: e.date, items: [] }; groups.push(g); }
                 g.items.push(e);
             });
-            const shown = groups.slice(0, evtState.showGroups);
+            // 再依月份分組（重要事紀依月份劃分，可展開／收合）
+            const months = [];
+            groups.forEach(g => {
+                const key = g.date.slice(0, 7);
+                let mo = months[months.length - 1];
+                if (!mo || mo.key !== key) { mo = { key, groups: [], count: 0, important: 0 }; months.push(mo); }
+                mo.groups.push(g); mo.count += g.items.length; mo.important += g.items.filter(e => e.important).length;
+            });
+            // 預設展開：最近一個有事紀的月份，以及目前檢視日期所在的月份
+            if (!evtState.openMonths) evtState.openMonths = new Set([months[0]?.key, sel.slice(0, 7)].filter(Boolean));
+            // 切換到其他月份的日期時，自動展開該月
+            if (evtState.lastSelMonth !== sel.slice(0, 7)) { evtState.openMonths.add(sel.slice(0, 7)); evtState.lastSelMonth = sel.slice(0, 7); }
+            const monthOpen = (key) => evtState.scope !== 'all' || evtState.openMonths.has(key);
 
             const scopeBtn = (key, label) => `<button type="button" onclick="window.evtSetScope('${key}')" class="px-3 py-1.5 rounded-lg text-xs font-bold ${evtState.scope === key ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}">${label}</button>`;
             const selD = parseLocalDate(sel);
@@ -4593,7 +4605,7 @@
                 </article>`;
             };
 
-            const groupsHtml = shown.map(g => {
+            const dateHtml = (g) => {
                 const isSel = g.date === sel;
                 return `<section class="relative ${isSel ? 'bg-indigo-50/50 ring-1 ring-indigo-200 rounded-2xl -mx-2 px-2 py-1' : ''}">
                     <button type="button" onclick="window.changeDate('${g.date}', true)" class="flex items-center gap-2 py-2 text-left group/d" title="切換戰情到這一天">
@@ -4603,7 +4615,23 @@
                     </button>
                     <div class="space-y-1 pb-2">${g.items.map(itemHtml).join('')}</div>
                 </section>`;
+            };
+            const groupsHtml = months.map(mo => {
+                const [my, mm] = mo.key.split('-').map(Number);
+                const open = monthOpen(mo.key);
+                const isSelMonth = mo.key === sel.slice(0, 7);
+                return `<div class="border border-slate-200 rounded-2xl overflow-hidden">
+                    <button type="button" onclick="window.evtToggleMonth('${mo.key}')" class="w-full flex items-center gap-2 px-4 py-3 text-left ${open ? 'bg-slate-50 border-b border-slate-200' : 'hover:bg-slate-50'}" aria-expanded="${open}">
+                        <svg class="w-4 h-4 text-slate-400 transition-transform ${open ? 'rotate-90' : ''}" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 5l7 7-7 7"></path></svg>
+                        <span class="font-extrabold text-slate-800">${my - 1911} 年 ${mm} 月</span>
+                        <span class="text-xs font-bold text-slate-500 bg-white border border-slate-200 rounded-md px-1.5 py-0.5">${mo.count} 則</span>
+                        ${mo.important ? `<span class="text-xs font-bold text-rose-600 bg-rose-50 border border-rose-100 rounded-md px-1.5 py-0.5">重要 ${mo.important}</span>` : ''}
+                        ${isSelMonth ? '<span class="text-[10px] font-bold text-indigo-600 bg-white border border-indigo-200 px-1.5 py-0.5 rounded">目前檢視月份</span>' : ''}
+                    </button>
+                    ${open ? `<div class="px-4 py-1 space-y-1">${mo.groups.map(dateHtml).join('')}</div>` : ''}
+                </div>`;
             }).join('');
+            const allOpen = months.length && months.every(mo => evtState.openMonths.has(mo.key));
 
             const empty = evtState.scope === 'date'
                 ? `<div class="py-10 text-center">
@@ -4627,20 +4655,50 @@
                 </div>
                 <div class="flex flex-wrap items-center gap-2 mb-3">
                     <div class="flex bg-slate-100 rounded-xl p-1" role="group" aria-label="顯示範圍">
-                        ${scopeBtn('all', '全部')}${scopeBtn('month', `${selD.getFullYear() - 1911}/${selD.getMonth() + 1} 月`)}${scopeBtn('date', `${selD.getMonth() + 1}/${selD.getDate()} 當日`)}
+                        ${scopeBtn('all', '全部')}${scopeBtn('date', `${selD.getMonth() + 1}/${selD.getDate()} 當日`)}
                     </div>
+                    <select onchange="window.evtSetMonth(this.value)" class="border rounded-xl px-3 py-2 text-sm ${evtState.scope === 'month' ? 'bg-indigo-50 border-indigo-200 text-indigo-700 font-bold' : 'bg-white border-slate-200 text-slate-600'}" aria-label="月份篩選">
+                        <option value="">所有月份</option>
+                        ${evtMonthOptions().map(m => `<option value="${m.key}" ${evtState.scope === 'month' && evtState.month === m.key ? 'selected' : ''}>${m.label}（${m.count} 則）</option>`).join('')}
+                    </select>
                     <select onchange="window.evtSetCategory(this.value)" class="bg-white border border-slate-200 rounded-xl px-3 py-2 text-sm text-slate-600" aria-label="類別篩選">
                         <option value="">所有類別</option>
                         ${EVT_CATEGORIES.map(c => `<option value="${c.key}" ${evtState.category === c.key ? 'selected' : ''}>${c.key}</option>`).join('')}
                     </select>
                 </div>
-                <div class="space-y-1">${groups.length ? groupsHtml : empty}</div>
-                ${groups.length > evtState.showGroups ? `<button type="button" onclick="window.evtShowMore()" class="w-full mt-2 py-2.5 rounded-xl border border-slate-200 text-sm font-bold text-slate-600 hover:bg-slate-50">顯示更早的事紀（還有 ${groups.length - evtState.showGroups} 天）</button>` : ''}`;
+                ${evtState.scope === 'all' && months.length > 1 ? `<div class="flex justify-end -mt-1 mb-2"><button type="button" onclick="window.evtToggleAllMonths(${allOpen ? 'false' : 'true'})" class="text-xs font-bold text-slate-500 hover:text-indigo-600">${allOpen ? '全部收合' : '全部展開'}</button></div>` : ''}
+                <div class="space-y-2">${groups.length ? groupsHtml : empty}</div>`;
         }
 
         window.evtSetScope = function(s) { evtState.scope = s; evtState.showGroups = EVT_PAGE; renderEvents(); };
         window.evtSetCategory = function(c) { evtState.category = c; evtState.showGroups = EVT_PAGE; renderEvents(); };
+        // 月份下拉選單：列出有事紀的月份（依類別篩選後計數），由新到舊
+        function evtMonthOptions() {
+            const m = new Map();
+            projectEvents.forEach(e => {
+                if (evtState.category && e.category !== evtState.category) return;
+                const k = e.date.slice(0, 7); m.set(k, (m.get(k) || 0) + 1);
+            });
+            return [...m.entries()].sort((a, b) => b[0].localeCompare(a[0])).map(([key, count]) => {
+                const [y, mo] = key.split('-').map(Number);
+                return { key, count, label: `${y - 1911} 年 ${mo} 月` };
+            });
+        }
+        window.evtSetMonth = function(key) {
+            if (key) { evtState.scope = 'month'; evtState.month = key; } else { evtState.scope = 'all'; evtState.month = null; }
+            renderEvents();
+        };
         window.evtShowMore = function() { evtState.showGroups += EVT_PAGE; renderEvents(); };
+        window.evtToggleMonth = function(key) {
+            if (evtState.scope !== 'all') return;
+            if (evtState.openMonths.has(key)) evtState.openMonths.delete(key); else evtState.openMonths.add(key);
+            renderEvents();
+        };
+        window.evtToggleAllMonths = function(open) {
+            const keys = [...new Set(evtFiltered().map(e => e.date.slice(0, 7)))];
+            evtState.openMonths = new Set(open ? keys : []);
+            renderEvents();
+        };
 
         // ---- 新增／編輯 ----
         window.evtOpenModal = function(id) {
