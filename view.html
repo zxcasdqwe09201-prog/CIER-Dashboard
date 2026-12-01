@@ -2152,13 +2152,16 @@
                     || /^(本日|今日)?(現場)?(施工)?(出工)?(人力|人員|機具|機械|設備|施工作業項目|作業項目|施工項目|工項)$/.test(line);
                 if (isHeader) {
                     const h = line.replace(/^[■□◆●▲★◎#＃\s]+/, '');
-                    if (/人力|出工|人員/.test(h)) cur = 'labor';
+                    if (/進度|情形|履約/.test(h)) cur = null;          // 例如「本日出工情形」「截至本日施工進度」是進度段
+                    else if (/人力|出工|人員/.test(h)) cur = 'labor';
                     else if (/機具|機械|設備/.test(h)) cur = 'equip';
                     else if (/施工|作業|項目|工項/.test(h) && !/進度/.test(h)) cur = 'const';
                     else cur = null;
                     return;
                 }
-                if (!cur) return;
+                if (!cur || /預定進度|實際進度/.test(line)) return;
+                // 廠商漏寫「機具」標題時，數量為「台／部／輛」且不含「人」的行仍歸為機具
+                if (cur === 'labor' && /\d+\s*(台|部|輛|組)/.test(line) && !/\d+\s*人/.test(line)) { sections.equip.push(line); return; }
                 sections[cur].push(cur === 'const' ? line.replace(/^\d+\s*[.、．)）]\s*/, '') : line);
             });
             r.labor = sections.labor; r.equip = sections.equip; r.const = sections.const;
