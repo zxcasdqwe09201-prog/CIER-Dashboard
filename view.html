@@ -4540,8 +4540,8 @@
             const sel = currentSelectedDate;
             return projectEvents.filter(e => {
                 if (evtState.category && e.category !== evtState.category) return false;
-                if (evtState.scope === 'date') return e.date === sel;
-                if (evtState.scope === 'month') return e.date.slice(0, 7) === (evtState.month || sel.slice(0, 7));
+                // 重要事紀不跟隨日報所選日期，只依月份與類別篩選
+                if (evtState.scope === 'month' && evtState.month) return e.date.slice(0, 7) === evtState.month;
                 return true;
             }).sort((a, b) => (b.date.localeCompare(a.date)) || ((b.createdAt || '').localeCompare(a.createdAt || '')));
         }
@@ -4550,9 +4550,6 @@
             const card = document.getElementById('evt-card');
             if (!card) return;
             const list = evtFiltered();
-            const sel = currentSelectedDate;
-            const selCount = eventsOn(sel).length;
-
             // 依日期分組
             const groups = [];
             list.forEach(e => {
@@ -4568,14 +4565,11 @@
                 if (!mo || mo.key !== key) { mo = { key, groups: [], count: 0, important: 0 }; months.push(mo); }
                 mo.groups.push(g); mo.count += g.items.length; mo.important += g.items.filter(e => e.important).length;
             });
-            // 預設展開：最近一個有事紀的月份，以及目前檢視日期所在的月份
-            if (!evtState.openMonths) evtState.openMonths = new Set([months[0]?.key, sel.slice(0, 7)].filter(Boolean));
-            // 切換到其他月份的日期時，自動展開該月
-            if (evtState.lastSelMonth !== sel.slice(0, 7)) { evtState.openMonths.add(sel.slice(0, 7)); evtState.lastSelMonth = sel.slice(0, 7); }
-            const monthOpen = (key) => evtState.scope !== 'all' || evtState.openMonths.has(key);
+            // 預設展開最近一個有事紀的月份（不隨日報所選日期變動）
+            if (!evtState.openMonths && months.length && evtState.scope === 'all' && !evtState.category) evtState.openMonths = new Set([months[0].key]);
+            const openSet = evtState.openMonths || new Set();
+            const monthOpen = (key) => evtState.scope !== 'all' || openSet.has(key);
 
-            const scopeBtn = (key, label) => `<button type="button" onclick="window.evtSetScope('${key}')" class="px-3 py-1.5 rounded-lg text-xs font-bold ${evtState.scope === key ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}">${label}</button>`;
-            const selD = parseLocalDate(sel);
 
             const itemHtml = (e) => {
                 const color = evtColor(e.category);
@@ -4606,39 +4600,30 @@
             };
 
             const dateHtml = (g) => {
-                const isSel = g.date === sel;
-                return `<section class="relative ${isSel ? 'bg-indigo-50/50 ring-1 ring-indigo-200 rounded-2xl -mx-2 px-2 py-1' : ''}">
-                    <button type="button" onclick="window.changeDate('${g.date}', true)" class="flex items-center gap-2 py-2 text-left group/d" title="切換戰情到這一天">
-                        <span class="font-mono font-extrabold text-sm ${isSel ? 'text-indigo-700' : 'text-slate-700'} group-hover/d:underline">${rocDateLabel(g.date)}</span>
+                return `<section class="relative">
+                    <div class="flex items-center gap-2 py-2">
+                        <span class="font-mono font-extrabold text-sm text-slate-700">${rocDateLabel(g.date)}</span>
                         ${g.date === todayStr ? '<span class="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded">今天</span>' : ''}
-                        ${isSel ? '<span class="text-[10px] font-bold text-indigo-600 bg-white border border-indigo-200 px-1.5 py-0.5 rounded">目前檢視</span>' : ''}
-                    </button>
+                    </div>
                     <div class="space-y-1 pb-2">${g.items.map(itemHtml).join('')}</div>
                 </section>`;
             };
             const groupsHtml = months.map(mo => {
                 const [my, mm] = mo.key.split('-').map(Number);
                 const open = monthOpen(mo.key);
-                const isSelMonth = mo.key === sel.slice(0, 7);
                 return `<div class="border border-slate-200 rounded-2xl overflow-hidden">
                     <button type="button" onclick="window.evtToggleMonth('${mo.key}')" class="w-full flex items-center gap-2 px-4 py-3 text-left ${open ? 'bg-slate-50 border-b border-slate-200' : 'hover:bg-slate-50'}" aria-expanded="${open}">
                         <svg class="w-4 h-4 text-slate-400 transition-transform ${open ? 'rotate-90' : ''}" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 5l7 7-7 7"></path></svg>
                         <span class="font-extrabold text-slate-800">${my - 1911} 年 ${mm} 月</span>
                         <span class="text-xs font-bold text-slate-500 bg-white border border-slate-200 rounded-md px-1.5 py-0.5">${mo.count} 則</span>
                         ${mo.important ? `<span class="text-xs font-bold text-rose-600 bg-rose-50 border border-rose-100 rounded-md px-1.5 py-0.5">重要 ${mo.important}</span>` : ''}
-                        ${isSelMonth ? '<span class="text-[10px] font-bold text-indigo-600 bg-white border border-indigo-200 px-1.5 py-0.5 rounded">目前檢視月份</span>' : ''}
                     </button>
                     ${open ? `<div class="px-4 py-1 space-y-1">${mo.groups.map(dateHtml).join('')}</div>` : ''}
                 </div>`;
             }).join('');
-            const allOpen = months.length && months.every(mo => evtState.openMonths.has(mo.key));
+            const allOpen = months.length && months.every(mo => openSet.has(mo.key));
 
-            const empty = evtState.scope === 'date'
-                ? `<div class="py-10 text-center">
-                        <p class="text-slate-500 font-bold">${rocDateLabel(sel)} 沒有重要事紀</p>
-                        <button type="button" onclick="window.evtOpenModal()" class="edit-only mt-3 text-sm font-bold text-indigo-600 hover:underline">＋ 新增這天的事紀</button>
-                   </div>`
-                : `<div class="py-10 text-center text-slate-400"><p class="font-bold">${projectEvents.length ? '沒有符合條件的事紀' : '尚無重要事紀'}</p><p class="text-xs mt-1">記錄會議、查驗、會勘、變更設計、工安事件等重要事項，並可附上相關文件</p></div>`;
+            const empty = `<div class="py-10 text-center text-slate-400"><p class="font-bold">${projectEvents.length ? '沒有符合條件的事紀' : '尚無重要事紀'}</p><p class="text-xs mt-1">記錄會議、查驗、會勘、變更設計、工安事件等重要事項，並可附上相關文件</p></div>`;
 
             card.innerHTML = `
                 <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
@@ -4647,16 +4632,13 @@
                             <svg class="w-5 h-5 text-amber-500" fill="currentColor" viewBox="0 0 24 24"><path d="M12 2l2.9 6.26L22 9.27l-5.2 4.87L18.18 22 12 18.27 5.82 22 7.2 14.14 2 9.27l7.1-1.01L12 2z"></path></svg>
                             重要事紀
                         </h2>
-                        <p class="text-xs text-slate-400 mt-0.5">共 ${projectEvents.length} 則・${selD.getMonth() + 1}/${selD.getDate()} 有 ${selCount} 則</p>
+                        <p class="text-xs text-slate-400 mt-0.5">共 ${projectEvents.length} 則・重要 ${projectEvents.filter(e => e.important).length} 則</p>
                     </div>
                     <button type="button" onclick="window.evtOpenModal()" class="edit-only bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-bold pl-3 pr-4 py-2.5 rounded-xl shadow-sm flex items-center gap-1.5">
                         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 4v16m8-8H4"></path></svg>新增事紀
                     </button>
                 </div>
                 <div class="flex flex-wrap items-center gap-2 mb-3">
-                    <div class="flex bg-slate-100 rounded-xl p-1" role="group" aria-label="顯示範圍">
-                        ${scopeBtn('all', '全部')}${scopeBtn('date', `${selD.getMonth() + 1}/${selD.getDate()} 當日`)}
-                    </div>
                     <select onchange="window.evtSetMonth(this.value)" class="border rounded-xl px-3 py-2 text-sm ${evtState.scope === 'month' ? 'bg-indigo-50 border-indigo-200 text-indigo-700 font-bold' : 'bg-white border-slate-200 text-slate-600'}" aria-label="月份篩選">
                         <option value="">所有月份</option>
                         ${evtMonthOptions().map(m => `<option value="${m.key}" ${evtState.scope === 'month' && evtState.month === m.key ? 'selected' : ''}>${m.label}（${m.count} 則）</option>`).join('')}
@@ -4691,6 +4673,7 @@
         window.evtShowMore = function() { evtState.showGroups += EVT_PAGE; renderEvents(); };
         window.evtToggleMonth = function(key) {
             if (evtState.scope !== 'all') return;
+            if (!evtState.openMonths) evtState.openMonths = new Set();
             if (evtState.openMonths.has(key)) evtState.openMonths.delete(key); else evtState.openMonths.add(key);
             renderEvents();
         };
@@ -4703,7 +4686,7 @@
         // ---- 新增／編輯 ----
         window.evtOpenModal = function(id) {
             const e = id ? projectEvents.find(x => x.id === id) : null;
-            evtState.editing = e ? JSON.parse(JSON.stringify(e)) : { date: currentSelectedDate, category: '會議', important: false, title: '', content: '', attachments: [] };
+            evtState.editing = e ? JSON.parse(JSON.stringify(e)) : { date: todayStr, category: '會議', important: false, title: '', content: '', attachments: [] };
             evtState.newFiles = [];
             evtState.removed = [];
             document.getElementById('evt-modal-title').innerText = e ? '編輯重要事紀' : '新增重要事紀';
